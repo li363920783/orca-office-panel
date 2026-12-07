@@ -21,6 +21,8 @@ export type DispatchInfo = {
 export type Desk = {
   id: string
   state: DeskState
+  /** main = bot 自己的会话（主位）；employee = 派来的 worker */
+  role: 'main' | 'employee'
   name: string
   workspace: string
   /** 最后一句（lastAssistantMessage），已截断 */
@@ -88,7 +90,8 @@ export type ReadResult = { ok: boolean; text: string; error: string }
 
 declare module 'orca' {
   interface PluginRequests {
-    'office.snapshot': { output: OfficeSnapshot }
+    /** force = 点「刷新」时用，跳过节流直接重新采集。 */
+    'office.snapshot': { input: { force?: boolean } | undefined; output: OfficeSnapshot }
     'office.send': { input: { dispatchId: string; text: string }; output: SendResult }
     'office.read': { input: { dispatchId: string }; output: ReadResult }
   }

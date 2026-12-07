@@ -1,5 +1,6 @@
 // 平面图界面。右侧边栏（窄）和编辑器 tab（宽）跑的是同一份代码，布局只跟宽度走。
-// 它只做两件事：向 worker 要快照、把快照画出来；指令交给 worker 用 `orchestration send` 发。
+// 它只做三件事：按 pollSeconds 自己向 worker 拉快照（推送到了就立刻更新）、把快照画出来、
+// 把指令交给 worker 用 `orchestration send` 发。
 import { ago, clock, duration } from './format'
 import type { Desk, OfficeSnapshot, Room } from './protocol'
 import { css } from './style'
@@ -10,6 +11,7 @@ const STATE_LABEL: Record<Desk['state'], string> = {
   idle: '干完空闲',
   reclaimed: '已回收下班'
 }
+const STATE_SHORT: Record<Desk['state'], string> = { working: '工作中', hand: '举手', idle: '空闲', reclaimed: '已回收' }
 const HAND_LABEL: Record<Room['hands'][number]['kind'], string> = {
   bot_item: '待你拍板',
   permission: '等权限',
@@ -21,31 +23,21 @@ const LINK_LABEL: Record<NonNullable<Desk['dispatch']>['link'], string> = {
   worktree: '已回收，只按派工的工作区放回原房间'
 }
 
-// 工位小场景（正面看一张桌子）。形状固定，状态靠外层 class 切换。
-const SCENE = `<svg class="scene" viewBox="0 0 100 76" aria-hidden="true">
-<rect class="chair" x="31" y="17" width="38" height="38" rx="9"/>
+/** 工位上的小人（侧身坐姿）。形状固定，状态靠外层 class 切换：敲键盘 / 抬手 / 趴着。 */
+const MINI = `<svg class="mini" viewBox="0 0 36 40" aria-hidden="true">
+<rect class="chair" x="9" y="7" width="18" height="21" rx="5"/>
 <g class="person">
-<path class="arm arm-l" d="M38 40 L31 51"/>
-<path class="arm arm-r" d="M62 40 L69 51"/>
-<rect class="body" x="34" y="31" width="32" height="25" rx="10"/>
-<circle class="head" cx="50" cy="21" r="9.5"/>
+<path class="arm arm-l" d="M13.5 22 L10.5 29"/>
+<path class="arm arm-r" d="M22.5 22 L25.5 29"/>
+<rect class="body" x="11" y="17" width="14" height="13" rx="5"/>
+<circle class="head" cx="18" cy="11" r="5.5"/>
 </g>
-<rect class="kbd" x="39" y="49" width="22" height="2.4" rx="1"/>
-<rect class="monitor" x="64" y="33" width="25" height="16" rx="2"/>
-<rect class="screen" x="66" y="35" width="21" height="12" rx="1"/>
-<rect class="desk-top" x="7" y="51" width="86" height="5" rx="1.5"/>
-<rect class="desk-front" x="11" y="56" width="78" height="18"/>
-<path class="lamp-arm" d="M17 51 L17 43 L22 40"/>
-<circle class="lamp" cx="23.5" cy="39.5" r="2.8"/>
-<path class="arm arm-up" d="M62 40 L73 15"/>
-<circle class="palm" cx="74" cy="11" r="3.6"/>
-</svg>`
-
-const DOOR = `<svg class="door" viewBox="0 0 34 34" aria-hidden="true">
-<rect class="gap" x="4" y="0" width="30" height="4"/>
-<path class="leaf-open" d="M34 2 L34 32"/>
-<path class="arc" d="M34 32 A30 30 0 0 1 4 2"/>
-<path class="leaf-closed" d="M4 2 L34 2"/>
+<rect class="key k1" x="9.5" y="29.4" width="4.5" height="2.6" rx=".8"/>
+<rect class="key k2" x="15.75" y="29.4" width="4.5" height="2.6" rx=".8"/>
+<rect class="key k3" x="22" y="29.4" width="4.5" height="2.6" rx=".8"/>
+<rect class="desk-top" x="3" y="32.4" width="30" height="3" rx="1"/>
+<path class="arm arm-up" d="M22.5 22 L29 10"/>
+<circle class="palm" cx="29.6" cy="7.6" r="2.4"/>
 </svg>`
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
@@ -55,18 +47,27 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text 
   return node
 }
 
+/** 限两行、省略号收尾。必须套在 grid 项里面的 span 上（见 style.ts 的 .clamp2）。 */
+function clamp2(text: string): HTMLSpanElement {
+  return el('span', 'clamp2', text)
+}
+
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
-/** 请求 worker 失败后，隔这么久再试一次。 */
-const RETRY_MS = 30_000
 const list = (values: string[]): string => (values.length > 0 ? values.join('、') : '无')
+const DEFAULT_POLL_SECONDS = 10
+const MIN_POLL_MS = 2000
 
 let snapshot: OfficeSnapshot | null = null
 let pullError = ''
 let pulling = false
-let heardAt = Date.now()
-let retryAt = 0
+let lastHeardAt = 0
+let lastPushAt = 0
+let pushCount = 0
+let lastPullAt = 0
 let openId: string | null = null
 let filledId: string | null = null
+/** 点了「已下班 N 人」展开的房间 */
+const expanded = new Set<string>()
 
 const style = document.createElement('style')
 style.textContent = css
@@ -111,10 +112,13 @@ document.body.append(root)
 
 const allDesks = (): Desk[] => (snapshot?.rooms ?? []).flatMap((room) => room.desks)
 const deskById = (id: string | null): Desk | undefined => (id === null ? undefined : allDesks().find((desk) => desk.id === id))
+const pollMs = (): number => Math.max(MIN_POLL_MS, (snapshot?.pollSeconds ?? DEFAULT_POLL_SECONDS) * 1000)
+const initial = (name: string): string => Array.from(name)[0] ?? '·'
 
 function renderTicker(): void {
   ticker.replaceChildren()
   const counts = snapshot?.counts ?? { working: 0, hand: 0, idle: 0, reclaimed: 0 }
+  const stats = el('div', 'stats')
   const rows: [Desk['state'], number, string][] = [
     ['working', counts.working, '人工作'],
     ['hand', counts.hand, '举手'],
@@ -122,24 +126,36 @@ function renderTicker(): void {
     ['reclaimed', counts.reclaimed, '已回收']
   ]
   for (const [state, count, label] of rows) {
-    const tally = el('div', `tally t-${state}`)
-    tally.append(el('i'), el('b', '', String(count)), el('span', '', label))
-    ticker.append(tally)
+    const stat = el('div', `stat t-${state}`)
+    const caption = el('span')
+    caption.append(el('i'), document.createTextNode(label))
+    stat.append(el('b', '', String(count)), caption)
+    stats.append(stat)
   }
-  const stamp = el('div', 'stamp')
-  stamp.append(el('span', '', snapshot ? `刷新于 ${clock(snapshot.fetchedAt)}` : pulling ? '连接中…' : '未连接'))
-  const refresh = el('button', '', '刷新')
+  const meta = el('div', 'meta')
+  const stamp = el(
+    'span',
+    pullError === '' ? 'stamp' : 'stamp bad',
+    lastHeardAt === 0 ? (pulling ? '连接中…' : '未连接') : `刷新于 ${clock(lastHeardAt)}`
+  )
+  const refresh = el('button', '', pullError === '' ? '刷新' : '重试')
   refresh.type = 'button'
   refresh.disabled = pulling
-  refresh.addEventListener('click', () => void pull())
-  stamp.append(refresh)
-  ticker.append(stamp)
+  refresh.addEventListener('click', () => void pull(true))
+  // 推送和拉取分开写：推送通道断了（一直「还没收到」）也看得见。
+  const lane = el(
+    'span',
+    'lane',
+    `推送 ${lastPushAt === 0 ? '还没收到' : clock(lastPushAt)} · 拉取 ${lastPullAt === 0 ? '还没拉过' : clock(lastPullAt)}`
+  )
+  meta.append(stamp, lane, refresh)
+  ticker.append(stats, meta)
 }
 
 function renderBanner(): void {
   banner.replaceChildren()
   if (pullError !== '') {
-    banner.append(el('strong', '', '读取平面图失败'), document.createTextNode(pullError))
+    banner.append(el('strong', '', '读取平面图失败'), document.createTextNode(`${pullError}（点「重试」再拉一次）`))
   } else if (snapshot && !snapshot.ok) {
     banner.append(
       el('strong', '', '没连到服务器'),
@@ -148,65 +164,101 @@ function renderBanner(): void {
   }
 }
 
+/** 第三行：正在做什么 / 等你拍板什么 / 最后一句。 */
+function activityOf(desk: Desk): string {
+  if (desk.state === 'working') return desk.tool === '' ? '正在工作' : `正在跑 ${desk.tool}`
+  if (desk.state === 'hand') return desk.hand === '' ? '等你拍板' : `等你拍板：${desk.hand}`
+  if (desk.state === 'idle') return desk.last === '' ? '（没有留下话）' : desk.last
+  return '工位已回收'
+}
+
+function whenOf(desk: Desk, now: number): string {
+  if (desk.state === 'reclaimed') return `回收于 ${ago(desk.since, now)}`
+  if (desk.state === 'idle') return `干完于 ${ago(desk.since, now)}`
+  return `已持续 ${duration(desk.since, now)}`
+}
+
+function mark(node: HTMLElement, desk: Desk, extra = ''): void {
+  node.dataset.id = desk.id
+  if (desk.id === openId) node.classList.add('is-open')
+  node.setAttribute('aria-label', `${desk.name}，${STATE_LABEL[desk.state]}${extra}，工作区 ${desk.workspace}`)
+}
+
+/** 主管桌：bot 自己的会话。整间房最宽的一张，头像更大，标「主位」。 */
+function renderMain(desk: Desk, room: Room, now: number): HTMLButtonElement {
+  const node = el('button', `main-seat s-${desk.state}`)
+  node.type = 'button'
+  mark(node, desk, '，主位')
+  node.title = desk.name
+  node.append(el('span', 'seat-face', initial(room.name)))
+  const bodyNode = el('span', 'seat-body')
+  const top = el('span', 'seat-top')
+  top.append(el('span', 'seat-name', desk.name), el('span', 'seat-tag', '主位'), el('span', `chip s-${desk.state}`, STATE_SHORT[desk.state]))
+  const last = el('span', 'seat-last')
+  last.append(clamp2(activityOf(desk)))
+  bodyNode.append(top, last, el('span', 'desk-when', whenOf(desk, now)))
+  node.append(bodyNode)
+  return node
+}
+
+/** 员工工位：任务标题 / 状态 chip / 活动或最后一句。 */
 function renderDesk(desk: Desk, now: number): HTMLButtonElement {
   const node = el('button', `desk s-${desk.state}`)
   node.type = 'button'
-  node.dataset.id = desk.id
-  if (desk.id === openId) node.classList.add('is-open')
-  node.setAttribute('aria-label', `${desk.name}，${STATE_LABEL[desk.state]}，工作区 ${desk.workspace}`)
-  // 卡片本身是 grid 项，display 会被 blockify，-webkit-line-clamp 就失效了（文字被硬切）。
-  // 所以限行放在里面的 span 上（.clamp2），外层只管排版。
-  if (desk.state === 'hand' && desk.hand !== '') {
-    const bubble = el('span', 'bubble')
-    bubble.append(el('span', 'clamp2', desk.hand))
-    node.append(bubble)
-  }
-  node.insertAdjacentHTML('beforeend', SCENE)
-  node.append(el('span', 'who', desk.name))
-  let what = ''
-  let when = ''
-  if (desk.state === 'working') {
-    what = desk.tool === '' ? '正在工作' : `正在跑 ${desk.tool}`
-    when = `已持续 ${duration(desk.since, now)}`
-  } else if (desk.state === 'hand') {
-    what = '等你拍板'
-    when = `已持续 ${duration(desk.since, now)}`
-  } else if (desk.state === 'idle') {
-    what = desk.last === '' ? '（没有留下话）' : desk.last
-    when = `干完于 ${ago(desk.since, now)}`
-  } else {
-    what = '工位已回收'
-    when = `回收于 ${ago(desk.since, now)}`
-  }
-  const whatNode = el('span', 'what')
-  whatNode.append(el('span', 'clamp2', what))
-  node.append(whatNode, el('span', 'when', when))
+  mark(node, desk)
+  node.title = desk.name
+  node.insertAdjacentHTML('beforeend', MINI)
+  const text = el('span', 'desk-text')
+  const chipRow = el('span', 'desk-chip-row')
+  chipRow.append(el('span', `chip s-${desk.state}`, STATE_SHORT[desk.state]), el('span', 'desk-when', whenOf(desk, now)))
+  const line = el('span', 'desk-line')
+  line.append(clamp2(activityOf(desk)))
+  text.append(el('span', 'desk-title', desk.name), chipRow, line)
+  node.append(text)
+  return node
+}
+
+/** 已下班的人：折叠区里的一行，点开看详情。 */
+function renderOff(desk: Desk, now: number): HTMLButtonElement {
+  const node = el('button', 'off-row')
+  node.type = 'button'
+  mark(node, desk)
+  node.append(el('span', 'off-name', desk.name), el('span', 'off-when', whenOf(desk, now)))
+  return node
+}
+
+function badge(kind: 'working' | 'hand' | 'idle', count: number, label: string): HTMLSpanElement {
+  const node = el('span', `badge b-${kind}${count === 0 ? ' is-zero' : ''}`)
+  node.append(el('i'), el('b', '', String(count)), document.createTextNode(label))
   return node
 }
 
 function renderRoom(room: Room, now: number): HTMLElement {
-  const node = el('section', `room${room.onLeave ? ' is-leave' : ''}${room.kind === 'common' ? ' is-common' : ''}`)
-  const plate = el('header', 'plate')
-  plate.append(el('span', 'plate-name', room.name))
-  if (room.specialty !== '') plate.append(el('span', 'plate-sub', room.specialty))
-  if (room.host !== '') plate.append(el('span', 'plate-tag', `在 ${room.host}`))
-  if (room.paused) plate.append(el('span', 'plate-tag', '已暂停'))
-  const tally = room.desks.reduce(
-    (sum, desk) => {
-      sum[desk.state] += 1
-      return sum
-    },
-    { working: 0, hand: 0, idle: 0, reclaimed: 0 }
-  )
+  const tally = { working: 0, hand: 0, idle: 0, reclaimed: 0 }
+  for (const desk of room.desks) tally[desk.state] += 1
   // 举手数 = 举手的工位 + 举在房间门口的（待你拍板 / 等权限 / 等处理），和顶部汇总一个口径。
   const handCount = tally.hand + room.hands.length
-  if (room.desks.length > 0 || handCount > 0) {
-    const parts = [`${tally.working} 工作`, handCount > 0 ? `${handCount} 举手` : '', `${tally.idle} 空闲`]
-    plate.append(el('span', 'plate-tag', parts.filter((part) => part !== '').join(' · ')))
+  const node = el('section', `room${room.onLeave ? ' is-leave' : ''}${room.kind === 'common' ? ' is-common' : ''}${handCount > 0 ? ' has-hand' : ''}`)
+
+  const headNode = el('header', 'room-head')
+  headNode.append(el('span', `bot-face${room.kind === 'common' ? ' is-common' : ''}`, initial(room.name)))
+  const idNode = el('div', 'room-id')
+  idNode.append(el('h3', 'room-name', room.name))
+  if (room.specialty !== '') {
+    const sub = el('p', 'room-sub')
+    sub.append(clamp2(room.specialty))
+    sub.title = room.specialty
+    idNode.append(sub)
   }
-  node.append(plate)
-  node.insertAdjacentHTML('beforeend', DOOR)
-  node.append(el('div', 'sign', room.kind === 'common' ? '空着' : '休息中'))
+  headNode.append(idNode)
+  const badges = el('div', 'badges')
+  badges.append(badge('working', tally.working, '工作'), badge('hand', handCount, '举手'), badge('idle', tally.idle, '空闲'))
+  if (room.host !== '') badges.append(el('span', 'tag', `在 ${room.host}`))
+  if (room.paused) badges.append(el('span', 'tag', '已暂停'))
+  if (room.onLeave) badges.append(el('span', 'tag', room.kind === 'common' ? '空着' : '休假中'))
+  headNode.append(badges)
+  node.append(headNode)
+
   const hands = el('div', 'hands')
   for (const hand of room.hands) {
     const chipNode = el('div', 'hand-chip', `${HAND_LABEL[hand.kind]}：${hand.text}`)
@@ -214,9 +266,32 @@ function renderRoom(room: Room, now: number): HTMLElement {
     hands.append(chipNode)
   }
   node.append(hands)
+
+  // 主位排最前，员工两列；已回收的收进房间底部的折叠区，不把在岗的人挤下去。
   const desks = el('div', 'desks')
-  for (const desk of room.desks) desks.append(renderDesk(desk, now))
+  const off = el('div', 'off-list')
+  for (const desk of room.desks) {
+    if (desk.role === 'main') node.append(renderMain(desk, room, now))
+    else if (desk.state === 'reclaimed') off.append(renderOff(desk, now))
+    else desks.append(renderDesk(desk, now))
+  }
   node.append(desks)
+  if (off.childElementCount > 0) {
+    const wrap = el('div', 'off-work')
+    const open = expanded.has(room.id)
+    const toggle = el('button', 'off-toggle')
+    toggle.type = 'button'
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.append(el('span', 'chev'), document.createTextNode(`已下班 ${off.childElementCount} 人`))
+    toggle.addEventListener('click', () => {
+      if (expanded.has(room.id)) expanded.delete(room.id)
+      else expanded.add(room.id)
+      renderFloor()
+    })
+    wrap.append(toggle)
+    if (open) wrap.append(off)
+    node.append(wrap)
+  }
   node.append(el('p', 'more', room.hidden > 0 ? `还有 ${room.hidden} 个工位没画（时间窗内）` : ''))
   return node
 }
@@ -248,8 +323,26 @@ function renderDiag(): void {
   const line = (text: string, bad = false): void => {
     details.append(el('p', bad ? 'bad' : '', text))
   }
+
+  details.append(el('h3', '', '刷新通道'))
+  line(
+    lastPushAt === 0
+      ? '最后一次推送：还没收到过。推送只是加速通道，没收到不影响更新（面板自己按刷新间隔拉）。'
+      : `最后一次推送：${clock(lastPushAt)}（${ago(lastPushAt, Date.now())}，累计 ${pushCount} 次）`
+  )
+  line(
+    lastPullAt === 0
+      ? pullError === ''
+        ? '最后一次拉取：还没拉过'
+        : `最后一次拉取：失败 —— ${pullError}`
+      : pullError === ''
+        ? `最后一次拉取：${clock(lastPullAt)} · 成功`
+        : `最后一次拉取：${clock(lastPullAt)} · 失败 —— ${pullError}`,
+    pullError !== ''
+  )
+  if (s) line(`这份数据采集于：${clock(s.fetchedAt)}；面板每 ${s.pollSeconds} 秒自己拉一次，隐藏时不拉。`)
+
   if (!s) {
-    line(pullError === '' ? '还没有采集过。' : `请求 worker 失败：${pullError}`, pullError !== '')
     diag.append(details)
     return
   }
@@ -292,6 +385,7 @@ function renderDiag(): void {
   }
   details.append(el('h3', '', '口径'))
   line('房间按「工作区挂在哪个 bot 名下」划分，不代表是谁派的工。')
+  line('主位 = bot 自己的会话（会话名与 bot 名相同）；认不出的会话一律当员工，不猜。')
   line('派工与员工的对应只用可证明的等式，连不上的不猜。')
   diag.append(details)
 }
@@ -306,14 +400,9 @@ function fillDrawer(desk: Desk): void {
   chip.textContent = STATE_LABEL[desk.state]
   title.textContent = desk.name
   facts.replaceChildren()
+  fact('身份', desk.role === 'main' ? '主位（bot 自己的会话）' : '员工（派来的 worker）')
   fact('所属工作区', desk.workspace || '（未知）')
-  const since =
-    desk.state === 'reclaimed'
-      ? `回收于 ${ago(desk.since, now)}`
-      : desk.state === 'idle'
-        ? `干完于 ${ago(desk.since, now)}`
-        : `已持续 ${duration(desk.since, now)}`
-  fact('状态', `${STATE_LABEL[desk.state]} · ${since}`)
+  fact('状态', `${STATE_LABEL[desk.state]} · ${whenOf(desk, now)}`)
   fact('最后一句', desk.last === '' ? '（没有）' : desk.last)
   fact('正在跑的工具', desk.tool === '' ? '（没在跑工具）' : desk.tool, true)
   if (desk.hand !== '') fact('待决问题', desk.hand)
@@ -379,17 +468,41 @@ function closeDrawer(): void {
   node?.focus()
 }
 
-async function pull(): Promise<void> {
+// 面板自己的定时拉取：按设置里的 pollSeconds 走，不靠推送。隐藏时停表，回来立刻拉一次。
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let timerMs = 0
+
+function stopTimer(): void {
+  if (pollTimer !== undefined) clearInterval(pollTimer)
+  pollTimer = undefined
+}
+
+function startTimer(): void {
+  stopTimer()
+  if (document.hidden) return
+  timerMs = pollMs()
+  pollTimer = setInterval(() => {
+    if (!document.hidden) void pull()
+  }, timerMs)
+}
+
+/** 快照里的 pollSeconds 变了（设置改了）就按新间隔重排。 */
+function syncTimer(): void {
+  if (pollTimer !== undefined && timerMs !== pollMs()) startTimer()
+}
+
+async function pull(force = false): Promise<void> {
   if (pulling) return
   pulling = true
   renderTicker()
   try {
-    snapshot = await orca.plugin.request('office.snapshot')
+    snapshot = await orca.plugin.request('office.snapshot', force ? { force: true } : undefined)
     pullError = ''
-    heardAt = Date.now()
+    lastHeardAt = Date.now()
+    lastPullAt = lastHeardAt
+    syncTimer()
   } catch (error) {
     pullError = messageOf(error)
-    retryAt = Date.now() + RETRY_MS
   } finally {
     pulling = false
     renderAll()
@@ -437,7 +550,7 @@ async function readReply(): Promise<void> {
 }
 
 floor.addEventListener('click', (event) => {
-  const target = (event.target as Element).closest('.desk')
+  const target = (event.target as Element).closest('.desk, .main-seat, .off-row')
   if (target instanceof HTMLElement && target.dataset.id) open(target.dataset.id)
 })
 close.addEventListener('click', closeDrawer)
@@ -446,20 +559,28 @@ read.addEventListener('click', () => void readReply())
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeDrawer()
 })
+// 推送是加速通道：到了就立刻更新；没到也无所谓，定时拉取兜着。
 orca.plugin.on('office.changed', (next) => {
   snapshot = next
   pullError = ''
-  heardAt = Date.now()
+  lastPushAt = Date.now()
+  lastHeardAt = lastPushAt
+  pushCount += 1
+  syncTimer()
   renderAll()
 })
-// worker 空闲时会被 Orca 停掉，post 就断了；两轮没动静就主动要一次，把它叫起来。
-setInterval(() => {
-  const stale = (snapshot?.pollSeconds ?? 10) * 2000 + 8000
-  if (pullError !== '' ? Date.now() > retryAt : Date.now() - heardAt > stale) void pull()
-}, 4000)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopTimer()
+    return
+  }
+  void pull()
+  startTimer()
+})
 
 // 自定义编辑器必须向 Orca 要一次文档；平面图只读，不改文件。
 if (orca.document) void orca.document.get().catch(() => undefined)
 
 renderAll()
 void pull()
+startTimer()

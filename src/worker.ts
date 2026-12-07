@@ -32,6 +32,8 @@ const MAX_AGENT_LIST = 40
 const MAX_SHOWS_PER_POLL = 60
 /** workspace.list 的 includeStatus 从宿主 API 1.7 起才有。 */
 const STATUS_MINOR = 7
+/** 面板自己按 pollSeconds 拉取；缓存比这新就直接回，不为每次拉取重跑一遍 CLI。 */
+const CACHE_OK_MS = 1500
 
 export type CliResult = { ok: boolean; json: unknown; error: string; ms: number }
 export type CliRunner = (args: string[]) => Promise<CliResult>
@@ -415,10 +417,18 @@ async function refresh(): Promise<OfficeSnapshot> {
     const orca = orcaRef
     if (!orca) throw new Error('worker 还没启动')
     inFlight = collect(orca)
-      .then((snapshot) => {
+      .then(async (snapshot) => {
         last = snapshot
-        if (JSON.stringify(snapshot).length <= MAX_POST_CHARS) orca.panels.post('office.changed', snapshot)
-        else logThrottled(orca, 'office.changed', '快照超过 256 KiB，没有推给面板')
+        // 推送只是加速通道：推不出去（面板没开、通道断了）不能把这一轮算作失败，否则轮询会被打断。
+        if (JSON.stringify(snapshot).length > MAX_POST_CHARS) {
+          logThrottled(orca, 'office.changed', '快照超过 256 KiB，没有推给面板')
+          return snapshot
+        }
+        try {
+          await orca.panels.post('office.changed', snapshot)
+        } catch (error) {
+          logThrottled(orca, 'office.changed', messageOf(error))
+        }
         return snapshot
       })
       .finally(() => {
@@ -451,9 +461,12 @@ function startPolling(): void {
 
 export default function activate(orca: OrcaWorkerApi): void {
   orcaRef = orca
-  orca.panels.handle('office.snapshot', async () => {
+  orca.panels.handle('office.snapshot', async (input) => {
     startPolling()
-    return last ?? (await refresh())
+    // 面板自己按 pollSeconds 定时拉：缓存够新就直接回（节流），点「刷新」带 force 才必须重新采集。
+    const cached = last
+    if (cached && input?.force !== true && Date.now() - cached.fetchedAt < Math.max(CACHE_OK_MS, cached.pollSeconds * 500)) return cached
+    return refresh()
   })
   orca.panels.handle('office.send', async (input) => send(orca, input))
   orca.panels.handle('office.read', async (input) => read(orca, input))

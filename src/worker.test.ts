@@ -2,6 +2,7 @@
 import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import * as main from './worker'
+import type { OfficeSnapshot } from './protocol'
 import type { CliResult, CliRunner } from './worker'
 
 // 两个开关都要关：否则 worker 一启动就轮询，并且真的去 fork `orca` CLI。
@@ -294,4 +295,52 @@ test('宿主 API 版本低于 1.7：压根不带 includeStatus', async () => {
   assert.deepEqual(asked, [{}])
   assert.equal(snapshot.diag.calls.find((call) => call.call === 'workspace.list')?.ok, true)
   assert.equal(snapshot.diag.notes.some((note) => note.includes('该宿主不支持 includeStatus')), true)
+})
+
+test('面板拉取节流：缓存够新就直接回，带 force 才重新采集', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({}, calls))
+  const worker = running = await mountWorker(main)
+  const psCalls = (): number => calls.filter((args) => args[0] === 'worktree').length
+  const first = await worker.request('office.snapshot')
+  assert.equal(psCalls(), 1)
+  const second = await worker.request('office.snapshot')
+  assert.equal(second.fetchedAt, first.fetchedAt)
+  assert.equal(psCalls(), 1, '缓存还新就不为这次拉取重跑 CLI')
+  await worker.request('office.snapshot', { force: true })
+  assert.equal(psCalls(), 2, '点「刷新」必须重新采集')
+  assert.deepEqual(worker.posts.map((post) => post.event), ['office.changed', 'office.changed'])
+})
+
+test('post 抛错不打断轮询：这一轮照样拿到快照，下一轮照样采集', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({}, calls))
+  const handlers = new Map<string, (input?: unknown) => unknown>()
+  // 用手写的 orca：只有它能让 panels.post 抛错（测试宿主里的 post 只记录、不失败）。
+  const orca = {
+    api: { major: 1, minor: 10 },
+    settings: { get: async () => ({}), onDidChange: () => ({ dispose: () => undefined }) },
+    log: () => undefined,
+    panels: {
+      handle: (name: string, handler: (input?: unknown) => unknown) => {
+        handlers.set(name, handler)
+        return { dispose: () => undefined }
+      },
+      post: async () => {
+        throw new Error('panel gone')
+      }
+    },
+    host: { has: () => false, call: async () => ({}) }
+  } as unknown as OrcaWorkerApi
+  main.default(orca)
+  try {
+    const snapshot = (await handlers.get('office.snapshot')?.()) as OfficeSnapshot | undefined
+    assert.equal(snapshot?.ok, true, '推不出去不算这一轮失败')
+    const psCalls = (): number => calls.filter((args) => args[0] === 'worktree').length
+    assert.equal(psCalls(), 1)
+    await handlers.get('office.snapshot')?.({ force: true })
+    assert.equal(psCalls(), 2, '推不出去之后不留「在飞」状态，下一次照常采集')
+  } finally {
+    main.deactivate()
+  }
 })

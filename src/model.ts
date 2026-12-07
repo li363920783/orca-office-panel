@@ -7,6 +7,8 @@ export const MAX_DESKS_PER_ROOM = 24
 export type RawAgent = {
   paneKey: string
   orcaSessionId?: string | null
+  /** 会话名；bot 自己的 home chat 就叫 bot 名 */
+  conversationName?: string | null
   state?: string
   taskTitle?: string | null
   displayName?: string | null
@@ -311,7 +313,11 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
     counts[desk.state] += 1
     room.desks.push(desk)
   }
+  // bot 自己的会话（主位）候选：home chat 的会话名就是 bot 名（1.4.284 实测：小崔 / 老四 / 一诺随访都是）。
+  // 认不出的（老宿主没有 conversationName、会话名不叫 bot 名）一律当员工，不猜。
+  const mainSeats = new Map<string, Desk[]>()
   for (const wt of worktrees) {
+    const bot = str(wt.bot)
     for (const agent of wt.agents ?? []) {
       if (!agent.paneKey) continue
       const hand = handByPane.get(agent.paneKey) ?? ''
@@ -322,21 +328,26 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
           Number(b.link === 'pane') - Number(a.link === 'pane') ||
           localTime(raw.shows[b.id]?.dispatch?.createdAt) - localTime(raw.shows[a.id]?.dispatch?.createdAt)
       )
-      place(
-        {
-          id: agent.paneKey,
-          state,
-          name: clip(agent.taskTitle || agent.displayName || wt.displayName, 60) || '未命名任务',
-          workspace: clip(wt.displayName, 60) || str(wt.repo),
-          last: clip(agent.lastAssistantMessage, 160),
-          tool: agent.toolName ? `${clip(agent.toolName, 24)}：${clip(agent.toolInput, 60)}` : '',
-          since: num(agent.stateStartedAt) || num(agent.updatedAt),
-          hand,
-          dispatch: dispatches[0] ?? null,
-          sendBlocked: dispatches.length === 0 ? '没找到对应的派工记录（这个 agent 不是通过派工启动的），不能下发指令' : ''
-        },
-        roomOf(wt)
-      )
+      const room = roomOf(wt)
+      const desk: Desk = {
+        id: agent.paneKey,
+        state,
+        role: 'employee',
+        name: clip(agent.taskTitle || agent.displayName || wt.displayName, 60) || '未命名任务',
+        workspace: clip(wt.displayName, 60) || str(wt.repo),
+        last: clip(agent.lastAssistantMessage, 160),
+        tool: agent.toolName ? `${clip(agent.toolName, 24)}：${clip(agent.toolInput, 60)}` : '',
+        since: num(agent.stateStartedAt) || num(agent.updatedAt),
+        hand,
+        dispatch: dispatches[0] ?? null,
+        sendBlocked: dispatches.length === 0 ? '没找到对应的派工记录（这个 agent 不是通过派工启动的），不能下发指令' : ''
+      }
+      place(desk, room)
+      if (bot !== '' && str(agent.conversationName) === bot) {
+        const list = mainSeats.get(room.id)
+        if (list) list.push(desk)
+        else mainSeats.set(room.id, [desk])
+      }
     }
   }
   const window = windowMs(raw.since)
@@ -353,6 +364,7 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
       {
         id: `dispatch:${row.dispatchId}`,
         state: 'reclaimed',
+        role: 'employee',
         name: clip(wt.displayName, 60) || str(wt.repo),
         workspace: clip(wt.displayName, 60) || str(wt.repo),
         last: '',
@@ -365,6 +377,11 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
       roomOf(wt)
     )
   }
+  // 同一个 bot 有多个同名会话面板时，最活跃的那个当主位，其余照常当员工。
+  for (const candidates of mainSeats.values()) {
+    candidates.sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || b.since - a.since)
+    candidates[0].role = 'main'
+  }
   if (releasedOutside > 0) notes.push(`${releasedOutside} 条已回收记录的工作区不在 ps 时间窗里，没画`)
   if (raw.ps?.truncated === true) notes.push(`ps 结果被截断（totalCount=${raw.ps.totalCount ?? '?'}），更早的工作区没画`)
   if (raw.bots === null) notes.push('bot list 失败，房间只按 ps 里出现的 bot 名建，门牌没有简介')
@@ -372,7 +389,7 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
   // 没连上就一间房也不画：拿不到数据时不拿 bot 名单充数。
   const all = raw.ps === null ? [] : [...rooms.values(), common]
   for (const room of all) {
-    room.desks.sort((a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || b.since - a.since)
+    room.desks.sort((a, b) => Number(b.role === 'main') - Number(a.role === 'main') || STATE_ORDER[a.state] - STATE_ORDER[b.state] || b.since - a.since)
     room.hidden = Math.max(0, room.desks.length - MAX_DESKS_PER_ROOM)
     room.desks = room.desks.slice(0, MAX_DESKS_PER_ROOM)
     room.onLeave = !room.desks.some((desk) => desk.state !== 'reclaimed')

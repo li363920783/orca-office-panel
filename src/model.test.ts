@@ -238,3 +238,45 @@ test('每间房最多画 24 个工位，其余只计数', () => {
   assert.equal(xiaocui?.hidden, 6)
   assert.equal(office.counts.idle, 30, '汇总数字不因上限而少算')
 })
+
+test('主位：会话名与 bot 名相同的那个 agent；认不出的都当员工', () => {
+  const agent = (session: string, state: string, name: string, conversationName?: string) => ({
+    paneKey: `structured-agent-session-${session}:chat`,
+    orcaSessionId: session,
+    state,
+    taskTitle: name,
+    conversationName,
+    stateStartedAt: NOW - HOUR
+  })
+  const office = buildOffice(
+    raw({
+      ps: {
+        worktrees: [
+          {
+            worktreeId: 'repo::/a',
+            path: '/a',
+            displayName: 'A',
+            bot: '小崔',
+            agents: [
+              agent('s1', 'working', '写周报'),
+              agent('s3', 'done', '小崔', '小崔'),
+              agent('s4', 'working', '小崔', '小崔'),
+              agent('s5', 'working', '别的事', '别的事')
+            ]
+          },
+          { worktreeId: 'repo::/b', path: '/b', displayName: 'B', bot: null, agents: [agent('s2', 'done', '无主', '小崔')] }
+        ],
+        hostScope: { hostIds: ['local'], omittedHostIds: [] },
+        truncated: false,
+        totalCount: 2
+      }
+    })
+  )
+  const desks = room(office, '小崔').desks
+  assert.equal(desks[0].role, 'main', '主位排最前')
+  assert.equal(desks[0].id, 'structured-agent-session-s4:chat', '两个同名会话里最活跃的那个当主位')
+  assert.deepEqual(desks.filter((desk) => desk.role === 'main').map((desk) => desk.id), ['structured-agent-session-s4:chat'])
+  assert.deepEqual(desks.filter((desk) => desk.role === 'employee').map((desk) => desk.name), ['写周报', '别的事', '小崔'])
+  assert.deepEqual(room(office, '公共工位区').desks.map((desk) => desk.role), ['employee'], '没挂在 bot 名下的工作区不认主位')
+  assert.deepEqual(office.counts, { working: 3, hand: 0, idle: 2, reclaimed: 0 }, '主位照样计入汇总')
+})
