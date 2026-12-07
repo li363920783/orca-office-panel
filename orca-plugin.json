@@ -1,0 +1,86 @@
+{
+  "manifestVersion": 2,
+  "id": "office-panel",
+  "name": "办公室平面图",
+  "version": "0.1.0",
+  "description": "把 Orca 的 bot 和 worker 画成一张办公室平面图：每个 bot 一间办公室，worker 是工位上的员工，工作 / 举手 / 空闲 / 已回收一眼看清，点员工可看详情并下发指令。",
+  "engines": {
+    "orca": ">=1.4.284"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "office",
+        "title": "办公室平面图",
+        "icon": "bot",
+        "entry": "src/floor.ts",
+        "ui": "html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "office",
+        "title": "办公室平面图",
+        "extensions": [
+          ".office"
+        ],
+        "entry": "src/floor.ts",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "office",
+        "title": "办公室平面图",
+        "extension": ".office"
+      }
+    ],
+    "settings": [
+      {
+        "key": "environment",
+        "title": "Orca 环境",
+        "type": "string",
+        "default": "",
+        "placeholder": "留空 = 本机",
+        "description": "environment 选择器：公司主体在另一台机器时填它的名字（`orca environment list` 里能看到的那个）。填了之后所有 CLI 调用都带 --environment <值>；留空只查本机。"
+      },
+      {
+        "key": "pollSeconds",
+        "title": "刷新间隔（秒）",
+        "type": "integer",
+        "default": 10,
+        "minimum": 5,
+        "maximum": 300,
+        "description": "每隔多少秒重新采集一次平面图。"
+      },
+      {
+        "key": "since",
+        "title": "时间窗",
+        "type": "string",
+        "default": "12h",
+        "placeholder": "12h",
+        "description": "只看这个时间内活跃过的工作区，格式是数字加 m / h / d / w（如 30m、12h、7d、2w）。已回收的工位也只统计这个时间窗内回收的。"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    }
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "Morin Li",
+    "url": "https://github.com/li363920783"
+  },
+  "repository": "https://github.com/li363920783/orca-office-panel"
+}

@@ -1,3 +1,102 @@
-# orca-office-panel
+# 办公室平面图（orca-office-panel）
 
-Orca 插件：把 bot 和 worker 画成办公室平面图。
+把 Orca 的 bot 和 worker 画成一张办公室平面图：每个 bot 一间办公室，worker 是工位上的员工。
+顶部一眼看到全公司「N 人工作 · M 举手 · K 空闲 · X 已回收」，点员工看详情并下发指令。
+
+只画平面图，不做状态栏条目和桌面通知。
+
+## 安装
+
+```sh
+orca plugin install li363920783/orca-office-panel@v0.1.0
+```
+
+首次安装会要你批准三样东西（只读）：
+
+| 能力 | 用途 |
+|---|---|
+| `settings:own` | 读插件自己的三个设置 |
+| `workspace:read` | `workspace.list`：看哪个工作区在等权限批准 |
+| `agent:read` | `agents.list`：看哪个 agent 在等人处理 |
+
+插件不申请 `terminal:send`，也不往任何 agent 的终端里打字。
+
+## 两种打开方式
+
+- **右侧边栏**：面板「办公室平面图」。窄，房间竖排，工位两列。
+- **编辑器 tab**：标签栏 `+` →「办公室平面图」，新建一个 `.office` 文件用全宽大屏打开。宽，房间平铺。
+
+两者是同一份代码，布局只跟宽度走。
+
+## 设置
+
+| 设置 | 默认 | 说明 |
+|---|---|---|
+| `environment` | 空 | 公司主体在另一台机器时填 environment 选择器，所有 CLI 调用都带 `--environment <值>`；留空只查本机 |
+| `pollSeconds` | 10 | 刷新间隔（5–300 秒） |
+| `since` | `12h` | 时间窗，数字加 `m` / `h` / `d` / `w`。只看这个时间内活跃过的工作区，已回收的工位也只统计窗内回收的 |
+
+## 画的是什么
+
+| 状态 | 判据 |
+|---|---|
+| 工作中 | `worktree ps` 里 agent 的 `state=working` |
+| 举手 | bot 有 `needs_you` 的待决事项（连得到派工就举在那个员工头上，否则举在房间门口）；或宿主 API 报这个工作区在等权限 / 有 agent `blocked`、`waiting` |
+| 空闲 | `state=done`，显示最后一句和干完多久 |
+| 已回收 | `orchestration worker-list` 里 `terminalState=released` 且回收时间在窗内，按派工的工作区放回原房间 |
+
+房间按「工作区挂在哪个 bot 名下」划分（`ps` 的 `bot` 字段），没归属的进公共工位区。
+这只是工作区的归属，不代表是谁派的工。没有活跃员工的房间整体「休假中」。
+
+每间房最多画 24 个工位，其余只计数；顶部汇总数字不受这个上限影响。
+
+## 派工怎么连到人
+
+下发指令要 `dispatchId`，而 `ps` 只给 agent 的面板。连接只用可证明的等式，连不上的不猜：
+
+1. `worker-show` 的 `dispatch.assigneePaneKey` === `ps` 的 `agents[].paneKey`；
+2. 或者：`assigneePaneKey` 的会话段（`structured-agent-session-<orcaSessionId>:<uuid>` 的前半）=== `agents[].orcaSessionId`，`ps` 里这个会话只有一个面板，**并且**这条派工的 `resource.worktreeId` === 该面板所在工作区的 `worktreeId`。
+
+**为什么有第 2 条**：在 Orca 1.4.284（L-hermes）上把全部 24 条未回收派工逐条对比过，第 1 条 **0/24 成立**——
+两者前半段相同，末尾的 uuid 不同（`assigneePaneKey` 末尾是终端面板 id，`ps` 的 `paneKey` 末尾是会话的 chat id）。
+第 2 条 11/24 命中，且这 11 条的 `worktreeId` 也都对得上。写在这里免得下一个人以为是笔误。
+
+连不上的派工（终端已退出、retained 等）列在「连接诊断」里；连不到派工的员工（bot 自己的会话等）输入框禁用并写明原因。
+
+## 下发指令
+
+只用 `orca orchestration send --to dispatch:<id> --type question`。
+派工不在当前平面图里、或输入为空时拒绝发送。发送后点「读取回应」看 `worker-read` 的最后几条回应。
+
+## 连接诊断
+
+面板底部「连接诊断」逐条列出每次调用：参数、耗时、失败原因原样显示，以及 `hostScope`（`hostIds` / `omittedHostIds`）、`environment` 选择器、`truncated`。
+任何一条失败只影响它对应的那部分显示；`worktree ps` 失败时整张图不画，直接显示「没连到服务器」和原因。
+
+## 目录
+
+```
+orca-plugin.json      manifest v2（trusted-worker）
+src/worker.ts         CLI（execFile + 参数数组，不走 shell）+ 两个只读宿主 API，轮询并 post 快照
+src/model.ts          原始载荷 -> 平面图，纯函数
+src/floor.ts          界面（边栏和编辑器共用）
+src/style.ts          样式，全部从 --orca-* 主题变量派生
+src/format.ts         时间说法
+src/protocol.ts       面板 <-> worker 的契约
+```
+
+## 开发
+
+```sh
+orca plugin types .      # 生成 .orca/types
+orca plugin validate .
+orca plugin check .
+orca plugin test .
+tsc -p .
+```
+
+`.ts` 入口由 Orca 直接转译加载，没有构建步骤；仓库不带 `package.json` 和 `@types/node`。
+
+## 许可
+
+MIT
