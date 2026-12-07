@@ -154,7 +154,13 @@ function renderDesk(desk: Desk, now: number): HTMLButtonElement {
   node.dataset.id = desk.id
   if (desk.id === openId) node.classList.add('is-open')
   node.setAttribute('aria-label', `${desk.name}，${STATE_LABEL[desk.state]}，工作区 ${desk.workspace}`)
-  if (desk.state === 'hand' && desk.hand !== '') node.append(el('span', 'bubble', desk.hand))
+  // 卡片本身是 grid 项，display 会被 blockify，-webkit-line-clamp 就失效了（文字被硬切）。
+  // 所以限行放在里面的 span 上（.clamp2），外层只管排版。
+  if (desk.state === 'hand' && desk.hand !== '') {
+    const bubble = el('span', 'bubble')
+    bubble.append(el('span', 'clamp2', desk.hand))
+    node.append(bubble)
+  }
   node.insertAdjacentHTML('beforeend', SCENE)
   node.append(el('span', 'who', desk.name))
   let what = ''
@@ -172,7 +178,9 @@ function renderDesk(desk: Desk, now: number): HTMLButtonElement {
     what = '工位已回收'
     when = `回收于 ${ago(desk.since, now)}`
   }
-  node.append(el('span', 'what', what), el('span', 'when', when))
+  const whatNode = el('span', 'what')
+  whatNode.append(el('span', 'clamp2', what))
+  node.append(whatNode, el('span', 'when', when))
   return node
 }
 
@@ -190,7 +198,12 @@ function renderRoom(room: Room, now: number): HTMLElement {
     },
     { working: 0, hand: 0, idle: 0, reclaimed: 0 }
   )
-  if (room.desks.length > 0) plate.append(el('span', 'plate-tag', `${tally.working} 工作 / ${tally.idle} 空闲`))
+  // 举手数 = 举手的工位 + 举在房间门口的（待你拍板 / 等权限 / 等处理），和顶部汇总一个口径。
+  const handCount = tally.hand + room.hands.length
+  if (room.desks.length > 0 || handCount > 0) {
+    const parts = [`${tally.working} 工作`, handCount > 0 ? `${handCount} 举手` : '', `${tally.idle} 空闲`]
+    plate.append(el('span', 'plate-tag', parts.filter((part) => part !== '').join(' · ')))
+  }
   node.append(plate)
   node.insertAdjacentHTML('beforeend', DOOR)
   node.append(el('div', 'sign', room.kind === 'common' ? '空着' : '休息中'))

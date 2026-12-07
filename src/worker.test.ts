@@ -1,5 +1,6 @@
 // 用 Orca 传给 worker 的 orca 对象跑 src/worker.ts 的 activate(orca)，CLI 换成假的。
-import { afterEach, assert, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test, type TestWorker } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
 import * as main from './worker'
 import type { CliResult, CliRunner } from './worker'
 
@@ -245,4 +246,52 @@ test('worker-show 查不到时，派工留在诊断里，不连任何 agent', as
   const snapshot = await worker.request('office.snapshot')
   assert.equal(snapshot.rooms[0].desks[0].dispatch, null)
   assert.deepEqual(snapshot.diag.unmatched.map((item) => item.reason), ['worker-show 没给出 assigneePaneKey', 'worker-show 没给出 assigneePaneKey'])
+})
+
+test('旧宿主不认识 includeStatus：去掉它重查，只少掉「等权限」那类举手', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({}, calls))
+  const worker = running = await mountWorker(main, {
+    host: mockHost({
+      results: {
+        'workspace.list': (params: { includeStatus?: boolean }) => {
+          if (params?.includeStatus) throw hostError('invalid_params', 'unknown field includeStatus')
+          return { workspaces: [{ id: 'repo::/c', kind: 'worktree', name: 'C', path: '/c', branch: 'main', hostId: 'local' }], truncated: false }
+        },
+        'agents.list': { agents: [] }
+      }
+    })
+  })
+  const snapshot = await worker.request('office.snapshot')
+  assert.equal(snapshot.ok, true)
+  const lists = snapshot.diag.calls.filter((call) => call.call === 'workspace.list')
+  assert.deepEqual(lists.map((call) => [call.args, call.ok]), [['{"includeStatus":true}', false], ['{}', true]])
+  assert.deepEqual(worker.host.callsOf('workspace.list'), [{ includeStatus: true }, {}])
+  assert.equal(snapshot.diag.notes.some((note) => note.includes('该宿主不支持 includeStatus')), true)
+  assert.deepEqual(snapshot.rooms[1].hands, [], '没有状态就没有「等权限」，别的照常')
+})
+
+test('宿主 API 版本低于 1.7：压根不带 includeStatus', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({}, calls))
+  const asked: unknown[] = []
+  const orca = {
+    api: { major: 1, minor: 6 },
+    settings: { get: async () => ({}) },
+    log: () => undefined,
+    host: {
+      has: () => true,
+      call: async (method: string, params: unknown) => {
+        if (method === 'workspace.list') {
+          asked.push(params)
+          return { workspaces: [], truncated: false }
+        }
+        return { agents: [] }
+      }
+    }
+  } as unknown as OrcaWorkerApi
+  const snapshot = await main.collect(orca)
+  assert.deepEqual(asked, [{}])
+  assert.equal(snapshot.diag.calls.find((call) => call.call === 'workspace.list')?.ok, true)
+  assert.equal(snapshot.diag.notes.some((note) => note.includes('该宿主不支持 includeStatus')), true)
 })

@@ -78,11 +78,11 @@ body {
 .hands:empty { display: none; }
 .hand-chip {
   position: relative;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
   padding: 4px 8px 4px 21px; font-size: 11px; line-height: 1.35;
   color: var(--orca-foreground);
   background: color-mix(in srgb, var(--orca-destructive) 12%, var(--orca-background));
   border-left: 3px solid var(--orca-destructive);
+  overflow-wrap: anywhere;
 }
 .hand-chip::before {
   content: ''; position: absolute; left: 7px; top: 8px;
@@ -105,18 +105,20 @@ body {
 
 /* 工位 */
 .desk {
-  all: unset; box-sizing: border-box; position: relative; display: grid; gap: 1px; align-content: start;
+  all: unset; box-sizing: border-box; position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; align-content: start;
   padding: 6px 6px 7px; border-radius: var(--orca-radius, 6px); cursor: pointer; text-align: left;
 }
 .desk:hover { background: var(--orca-accent); }
 .desk:focus-visible, .desk.is-open { outline: 2px solid var(--orca-ring, var(--orca-primary)); outline-offset: -2px; }
 .scene { display: block; width: 100%; max-width: 112px; height: auto; justify-self: center; overflow: visible; }
 .who { font-size: 11.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.what, .when { font-size: 10.5px; line-height: 1.35; color: var(--orca-muted-foreground); }
-.what { font-family: var(--orca-font-mono, monospace); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; word-break: break-all; }
+.what, .when { font-size: 10.5px; line-height: 1.35; color: var(--orca-muted-foreground); overflow-wrap: anywhere; }
+.what { font-family: var(--orca-font-mono, monospace); }
+/* 限两行、省略号收尾。必须放在 grid 项里面的 span 上：grid 项的 display 会被 blockify，
+   -webkit-box 变成 flow-root，-webkit-line-clamp 就失效，文字被硬切一半。 */
+.clamp2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .bubble {
-  position: relative; justify-self: center; max-width: 100%; margin-bottom: 3px; padding: 3px 7px;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  position: relative; box-sizing: border-box; justify-self: center; max-width: 100%; margin-bottom: 3px; padding: 3px 7px;
   font-size: 10.5px; line-height: 1.3;
   color: var(--orca-destructive-foreground); background: var(--orca-destructive);
   border-radius: 6px 6px 6px 2px;

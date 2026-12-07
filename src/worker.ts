@@ -30,6 +30,8 @@ const MAX_POST_CHARS = 240_000
 const LOG_INTERVAL_MS = 60_000
 const MAX_AGENT_LIST = 40
 const MAX_SHOWS_PER_POLL = 60
+/** workspace.list 的 includeStatus 从宿主 API 1.7 起才有。 */
+const STATUS_MINOR = 7
 
 export type CliResult = { ok: boolean; json: unknown; error: string; ms: number }
 export type CliRunner = (args: string[]) => Promise<CliResult>
@@ -250,12 +252,34 @@ export async function collect(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
   const hostCalls: CallDiag[] = []
   try {
     if (!orca.host.has('workspace.list')) throw new Error('这个 Orca 没有 workspace.list')
-    const started = Date.now()
-    const answer = await orca.host.call('workspace.list', { includeStatus: true })
-    hostWorkspaces = answer.workspaces ?? []
-    hostCalls.push({ call: 'workspace.list', args: '{ includeStatus: true }', ok: true, ms: Date.now() - started, error: '' })
+    // includeStatus 是宿主 API 1.7 才有的参数，旧宿主不认识会把整条调用拒掉（invalid_params）。
+    // 有版本号就先看；拿不到版本号就带上试一次，失败再去掉重查。只少掉「等权限」那类举手。
+    const minor = typeof orca.api?.minor === 'number' ? orca.api.minor : null
+    const withStatus = minor === null || minor >= STATUS_MINOR
+    if (!withStatus) extraNotes.push(`该宿主不支持 includeStatus（宿主 API 1.${minor}），没查工作区状态，少掉「等权限」那类举手`)
+    const list = async (params: { includeStatus?: boolean }): Promise<RawHostWorkspace[]> => {
+      const at = Date.now()
+      try {
+        const answer = await orca.host.call('workspace.list', params)
+        hostCalls.push({ call: 'workspace.list', args: JSON.stringify(params), ok: true, ms: Date.now() - at, error: '' })
+        return answer.workspaces ?? []
+      } catch (error) {
+        hostCalls.push({ call: 'workspace.list', args: JSON.stringify(params), ok: false, ms: Date.now() - at, error: messageOf(error) })
+        throw error
+      }
+    }
+    try {
+      hostWorkspaces = await list(withStatus ? { includeStatus: true } : {})
+    } catch (error) {
+      if (!withStatus) throw error
+      logThrottled(orca, 'workspace.list', messageOf(error))
+      hostWorkspaces = await list({})
+      extraNotes.push('该宿主不支持 includeStatus，已改查不含状态的工作区列表，少掉「等权限」那类举手')
+    }
   } catch (error) {
-    hostCalls.push({ call: 'workspace.list', args: '{ includeStatus: true }', ok: false, ms: 0, error: messageOf(error) })
+    if (!hostCalls.some((entry) => entry.call === 'workspace.list')) {
+      hostCalls.push({ call: 'workspace.list', args: '（没发出去）', ok: false, ms: 0, error: messageOf(error) })
+    }
     logThrottled(orca, 'workspace.list', messageOf(error))
   }
   if (hostWorkspaces) {

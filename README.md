@@ -7,8 +7,10 @@
 
 ## 安装
 
+需要 Orca 桌面版 ≥ 1.4.248（用到 manifest v2、`ui: "html"` 面板、自定义编辑器 `frame: "isolated"`、`newFiles`、插件设置）。
+
 ```sh
-orca plugin install li363920783/orca-office-panel@v0.1.0
+orca plugin install li363920783/orca-office-panel@v0.1.1
 ```
 
 首次安装会要你批准三样东西（只读）：

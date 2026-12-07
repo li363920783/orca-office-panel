@@ -2,3 +2,5 @@ node_modules/
 *.log
 .orca/
 artifacts/
+.claude/
+src/*.js
