@@ -7,9 +7,12 @@ export const MAX_DESKS_PER_ROOM = 24
 export type RawAgent = {
   paneKey: string
   orcaSessionId?: string | null
+  /** 按会话寻址的地址，如 `orca_session_id:<uuid>` */
+  address?: string | null
   /** 会话名；bot 自己的 home chat 就叫 bot 名 */
   conversationName?: string | null
   state?: string
+  agentType?: string | null
   taskTitle?: string | null
   displayName?: string | null
   lastAssistantMessage?: string | null
@@ -79,6 +82,10 @@ export type Raw = {
   hostWorkspaces: RawHostWorkspace[] | null
   /** workspace.list 的行 id -> agents.list 的结果 */
   hostAgents: Record<string, RawHostAgent[]>
+  /** `orca agent list` 的 paneKey -> kind（chat / terminal）；没查或没查到时缺省 */
+  agentKinds?: Record<string, string>
+  /** agent list 失败时的原话；空 = 没失败 */
+  agentListError?: string
   /** 实际使用的时间窗（worker 已校验过） */
   since: string
   /** worker 侧补充的诊断说明 */
@@ -92,6 +99,39 @@ const num = (value: unknown): number => (typeof value === 'number' && Number.isF
 export function clip(value: unknown, max = 160): string {
   const text = str(value).replace(/\s+/g, ' ').trim()
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+/** 回复通道：派工优先（v0.2.0 起就在用），否则 chat 会话的 orca_session_id。 */
+export function replyChannel(desk: Desk): 'dispatch' | 'session' | '' {
+  if (desk.sendBlocked !== '') return ''
+  if (desk.dispatch !== null) return 'dispatch'
+  return desk.sessionId !== '' ? 'session' : ''
+}
+
+export type RawTranscriptEntry = { kind?: string; role?: string; text?: string; name?: string; state?: string }
+/** `orca agent read` 的 entries 拼成可读文本。单条限长，整体上限 120k 字符。 */
+export function transcriptText(body: { entries?: RawTranscriptEntry[] } | null | undefined): string {
+  const lines: string[] = []
+  for (const entry of body?.entries ?? []) {
+    const kind = str(entry.kind)
+    const text = str(entry.text).trim()
+    if (kind === 'message') {
+      if (text !== '') lines.push(`[${str(entry.role) || 'message'}]\n${clipText(text, 4000)}`)
+    } else if (kind === 'tool') {
+      const state = str(entry.state)
+      lines.push(`[工具] ${str(entry.name) || '未知工具'}${state === '' ? '' : ` · ${state}`}`)
+    } else if (text !== '') {
+      lines.push(`[${kind || '记录'}] ${clipText(text, 4000)}`)
+    }
+  }
+  const joined = lines.join('\n\n')
+  if (joined === '') return '（没有可读的上下文）'
+  return joined.length > 120_000 ? `${joined.slice(0, 120_000)}\n\n…（上下文太长，只显示前 12 万字符）` : joined
+}
+
+/** 保留换行的截断（transcript 要按原样看）。 */
+function clipText(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
 /** `12h` / `30m` / `7d` / `2w` -> 毫秒；认不出来返回 null。 */
@@ -137,8 +177,17 @@ function dispatchInfo(row: RawWorkerRow, show: RawShow | undefined, link: Dispat
   }
 }
 
+/** 没有派工时，按会话回复能不能用：只有 chat 会话有可寻址地址才能。 */
+function replyBlocked(dispatch: DispatchInfo | null, address: string, kind: string): string {
+  if (dispatch !== null) return ''
+  if (address === '') return '这个会话没有可寻址的地址（也不是通过派工启动的），只能看上下文'
+  if (kind === 'chat') return ''
+  if (kind === 'terminal') return '终端型 agent 不收会话消息（要用终端 handle），只能看上下文'
+  return '没查到会话类型（agent list 没数据），无法按会话回复'
+}
+
 function emptyRoom(id: string, kind: Room['kind'], name: string, specialty: string, host = '', paused = false): Room {
-  return { id, kind, name, specialty, host, paused, hands: [], desks: [], hidden: 0, onLeave: true }
+  return { id, kind, name, specialty, host, paused, hands: [], desks: [], inProgress: 0, needsMe: 0, hidden: 0, onLeave: true }
 }
 
 /**
@@ -254,6 +303,8 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
 
   // bot 的待决事项：links[].ref 是 dispatchId 的，连到那个员工头上；连不到的算这间房举手。
   const handByPane = new Map<string, string>()
+  /** 每条 needs_you 落在哪间房、连到哪个会话；算「需要我」时按会话去重。 */
+  const itemRecordsByRoom = new Map<string, { room: Room; paneKey: string | undefined }[]>()
   const handText = (item: RawItem): string =>
     clip(item.question?.gist || item.question?.text || item.title, 200) || '有待决事项'
   for (const [bot, items] of Object.entries(raw.items)) {
@@ -264,6 +315,10 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
         .filter((link) => str(link.kind) === 'dispatch')
         .map((link) => dispatchToPane.get(str(link.ref)))
         .find((key): key is string => key !== undefined)
+      const records = itemRecordsByRoom.get(room.id)
+      const record = { room, paneKey: pane }
+      if (records) records.push(record)
+      else itemRecordsByRoom.set(room.id, [record])
       const text = handText(item)
       if (pane !== undefined) {
         if (!handByPane.has(pane)) handByPane.set(pane, text)
@@ -309,8 +364,16 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
 
   // 工位：每个 agent 面板一个；已回收的派工按 worktreeId 放回原工作区所在的房间。
   const counts = { working: 0, hand: 0, idle: 0, reclaimed: 0 }
+  /** 每间房里 blocked 的会话 id；「需要我」按会话去重时用。 */
+  const blockedByRoom = new Map<string, Set<string>>()
   const place = (desk: Desk, room: Room): void => {
     counts[desk.state] += 1
+    if (desk.agentState === 'working') room.inProgress += 1
+    if (desk.agentState === 'blocked') {
+      const set = blockedByRoom.get(room.id)
+      if (set) set.add(desk.id)
+      else blockedByRoom.set(room.id, new Set([desk.id]))
+    }
     room.desks.push(desk)
   }
   // bot 自己的会话（主位）候选：home chat 的会话名就是 bot 名（1.4.284 实测：小崔 / 老四 / 一诺随访都是）。
@@ -321,13 +384,18 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
     for (const agent of wt.agents ?? []) {
       if (!agent.paneKey) continue
       const hand = handByPane.get(agent.paneKey) ?? ''
-      const state: Desk['state'] = hand !== '' ? 'hand' : agent.state === 'working' ? 'working' : 'idle'
+      const agentState = str(agent.state)
+      const state: Desk['state'] =
+        hand !== '' || agentState === 'blocked' || agentState === 'waiting' ? 'hand' : agentState === 'working' ? 'working' : 'idle'
       // 同一个面板有多条派工时：paneKey 全等的那条最可靠，否则取最新创建的。
       const dispatches = (linked.get(agent.paneKey) ?? []).sort(
         (a, b) =>
           Number(b.link === 'pane') - Number(a.link === 'pane') ||
           localTime(raw.shows[b.id]?.dispatch?.createdAt) - localTime(raw.shows[a.id]?.dispatch?.createdAt)
       )
+      const dispatch = dispatches[0] ?? null
+      const address = str(agent.address)
+      const kind = str(raw.agentKinds?.[agent.paneKey])
       const room = roomOf(wt)
       const desk: Desk = {
         id: agent.paneKey,
@@ -335,12 +403,17 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
         role: 'employee',
         name: clip(agent.taskTitle || agent.displayName || wt.displayName, 60) || '未命名任务',
         workspace: clip(wt.displayName, 60) || str(wt.repo),
+        worktreeId: wt.worktreeId,
+        sessionId: str(agent.orcaSessionId) || sessionOf(agent.paneKey),
+        kind,
+        agentState,
+        address,
         last: clip(agent.lastAssistantMessage, 160),
         tool: agent.toolName ? `${clip(agent.toolName, 24)}：${clip(agent.toolInput, 60)}` : '',
         since: num(agent.stateStartedAt) || num(agent.updatedAt),
         hand,
-        dispatch: dispatches[0] ?? null,
-        sendBlocked: dispatches.length === 0 ? '没找到对应的派工记录（这个 agent 不是通过派工启动的），不能下发指令' : ''
+        dispatch,
+        sendBlocked: replyBlocked(dispatch, address, kind)
       }
       place(desk, room)
       if (bot !== '' && str(agent.conversationName) === bot) {
@@ -367,6 +440,11 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
         role: 'employee',
         name: clip(wt.displayName, 60) || str(wt.repo),
         workspace: clip(wt.displayName, 60) || str(wt.repo),
+        worktreeId: wt.worktreeId,
+        sessionId: '',
+        kind: '',
+        agentState: '',
+        address: '',
         last: '',
         tool: '',
         since: at,
@@ -385,10 +463,15 @@ export function buildOffice(raw: Raw): Omit<OfficeSnapshot, 'pollSeconds' | 'env
   if (releasedOutside > 0) notes.push(`${releasedOutside} 条已回收记录的工作区不在 ps 时间窗里，没画`)
   if (raw.ps?.truncated === true) notes.push(`ps 结果被截断（totalCount=${raw.ps.totalCount ?? '?'}），更早的工作区没画`)
   if (raw.bots === null) notes.push('bot list 失败，房间只按 ps 里出现的 bot 名建，门牌没有简介')
+  if (raw.agentListError) notes.push(`agent list 失败，查不到会话类型（chat / terminal）：${clip(raw.agentListError, 120)}`)
 
   // 没连上就一间房也不画：拿不到数据时不拿 bot 名单充数。
   const all = raw.ps === null ? [] : [...rooms.values(), common]
   for (const room of all) {
+    // 「需要我」= blocked 会话数 + 没有落在这些会话上的 needs_you 待办（按会话去重）。
+    const blocked = blockedByRoom.get(room.id) ?? new Set<string>()
+    const roomItems = itemRecordsByRoom.get(room.id) ?? []
+    room.needsMe = blocked.size + roomItems.filter((entry) => entry.paneKey === undefined || !blocked.has(entry.paneKey)).length
     room.desks.sort((a, b) => Number(b.role === 'main') - Number(a.role === 'main') || STATE_ORDER[a.state] - STATE_ORDER[b.state] || b.since - a.since)
     room.hidden = Math.max(0, room.desks.length - MAX_DESKS_PER_ROOM)
     room.desks = room.desks.slice(0, MAX_DESKS_PER_ROOM)

@@ -25,6 +25,16 @@ export type Desk = {
   role: 'main' | 'employee'
   name: string
   workspace: string
+  /** 会话所在工作区 id，用于「在 Orca 打开」 */
+  worktreeId: string
+  /** 会话 id（orcaSessionId）；认不出则空 */
+  sessionId: string
+  /** `orca agent list` 的 kind：chat / terminal；没查到则空 */
+  kind: string
+  /** `worktree ps` 的原始 state：working / blocked / waiting / done；已回收的空 */
+  agentState: string
+  /** 按会话寻址的地址，如 `orca_session_id:<uuid>`；空 = 不能按会话发 */
+  address: string
   /** 最后一句（lastAssistantMessage），已截断 */
   last: string
   /** 正在跑的工具：`<toolName>：<toolInput 截断>` */
@@ -34,7 +44,7 @@ export type Desk = {
   /** 举手气泡里的待决问题；没有则空 */
   hand: string
   dispatch: DispatchInfo | null
-  /** 空 = 可以下发指令；否则是不能发的原因 */
+  /** 空 = 可以回复；否则是不能回复的原因 */
   sendBlocked: string
 }
 
@@ -54,6 +64,10 @@ export type Room = {
   paused: boolean
   hands: RoomHand[]
   desks: Desk[]
+  /** 进行中的会话：agentState = working（owner 2026-12-08 拍板，blocked 不算进行中） */
+  inProgress: number
+  /** 需要我：blocked 会话数 + 未落在这些会话上的 needs_you 待办数（按会话去重） */
+  needsMe: number
   /** 超过每间房上限而没画的工位数 */
   hidden: number
   /** 没有在工作 / 举手 / 空闲的员工：整间房休假中 */
@@ -87,13 +101,18 @@ export type OfficeSnapshot = {
 
 export type SendResult = { ok: boolean; message: string }
 export type ReadResult = { ok: boolean; text: string; error: string }
+export type OpenResult = { ok: boolean; message: string }
 
 declare module 'orca' {
   interface PluginRequests {
     /** force = 点「刷新」时用，跳过节流直接重新采集。 */
     'office.snapshot': { input: { force?: boolean } | undefined; output: OfficeSnapshot }
-    'office.send': { input: { dispatchId: string; text: string }; output: SendResult }
-    'office.read': { input: { dispatchId: string }; output: ReadResult }
+    /** 回复一个会话：优先 dispatchId（派工记录），否则 sessionId（chat 会话）。 */
+    'office.send': { input: { text: string; dispatchId?: string; sessionId?: string }; output: SendResult }
+    /** 读上下文：sessionId 走 `orca agent read`，dispatchId 回退到 `worker-read`。 */
+    'office.read': { input: { sessionId?: string; dispatchId?: string; limit?: number }; output: ReadResult }
+    /** 在 Orca 里显示这个工作区（聊天 tab 暂时没有 CLI 能直接打开）。 */
+    'office.open': { input: { worktreeId: string }; output: OpenResult }
   }
   interface PluginPanelEvents {
     'office.changed': OfficeSnapshot

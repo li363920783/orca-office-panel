@@ -2,6 +2,7 @@
 // 它只做三件事：按 pollSeconds 自己向 worker 拉快照（推送到了就立刻更新）、把快照画出来、
 // 把指令交给 worker 用 `orchestration send` 发。
 import { ago, clock, duration } from './format'
+import { replyChannel } from './model'
 import type { Desk, OfficeSnapshot, Room } from './protocol'
 import { css } from './style'
 
@@ -66,6 +67,8 @@ let pushCount = 0
 let lastPullAt = 0
 let openId: string | null = null
 let filledId: string | null = null
+/** 展开了会话列表的 bot 卡片；默认全部收起。 */
+const openRooms = new Set<string>()
 /** 点了「已下班 N 人」展开的房间 */
 const expanded = new Set<string>()
 
@@ -94,18 +97,27 @@ close.setAttribute('aria-label', '关闭详情')
 head.append(chip, title, close)
 const body = el('div', 'drawer-body')
 const facts = el('dl', 'facts')
+// 会话上下文：自动展开最近 100 条，读失败时降级成一行错误 + 最后一句，不打断整块面板。
+const context = el('div', 'context')
+const contextHead = el('div', 'context-head')
+const read = el('button', '', '刷新上下文')
+read.type = 'button'
+const openOrca = el('button', '', '在 Orca 打开')
+openOrca.type = 'button'
+contextHead.append(el('span', 'context-title', '会话上下文'), read, openOrca)
+const reply = el('pre', 'reply')
+context.append(contextHead, reply)
+// 回复区：没有可寻址地址的会话整块不显示（不是只把按钮禁用）。
+const compose = el('div', 'compose')
 const input = el('textarea')
 input.rows = 3
-input.placeholder = '写下要这个 worker 做的事…'
 const actions = el('div', 'actions')
-const send = el('button', 'primary', '下发指令')
+const send = el('button', 'primary', '发送回复')
 send.type = 'button'
-const read = el('button', '', '读取回应')
-read.type = 'button'
-actions.append(send, read)
+actions.append(send)
+compose.append(input, actions)
 const note = el('p', 'note')
-const reply = el('pre', 'reply')
-body.append(facts, input, actions, note, reply)
+body.append(facts, context, compose, note)
 drawer.append(head, body)
 root.append(ticker, banner, scroll, drawer)
 document.body.append(root)
@@ -233,31 +245,73 @@ function badge(kind: 'working' | 'hand' | 'idle', count: number, label: string):
   return node
 }
 
-function renderRoom(room: Room, now: number): HTMLElement {
+/** 一级卡片上的一句话状态。顺序：暂停 > 需要我 > 进行中 > 休假/空闲。 */
+function roomStatus(room: Room): { key: string; label: string } {
+  if (room.paused) return { key: 'paused', label: '已暂停' }
+  if (room.needsMe > 0) return { key: 'need', label: '需要我' }
+  if (room.inProgress > 0) return { key: 'work', label: '进行中' }
+  if (room.onLeave) return { key: 'leave', label: room.kind === 'common' ? '空着' : '休假中' }
+  return { key: 'idle', label: '空闲' }
+}
+
+function tallyOf(room: Room): { working: number; hand: number; idle: number; reclaimed: number } {
   const tally = { working: 0, hand: 0, idle: 0, reclaimed: 0 }
   for (const desk of room.desks) tally[desk.state] += 1
-  // 举手数 = 举手的工位 + 举在房间门口的（待你拍板 / 等权限 / 等处理），和顶部汇总一个口径。
-  const handCount = tally.hand + room.hands.length
-  const node = el('section', `room${room.onLeave ? ' is-leave' : ''}${room.kind === 'common' ? ' is-common' : ''}${handCount > 0 ? ' has-hand' : ''}`)
+  return tally
+}
 
-  const headNode = el('header', 'room-head')
+/** 一级：一张 bot 卡片。一眼看到当前状态、几个进行中的会话、几个需要我；点开才画会话。 */
+function renderBotCard(room: Room, now: number): HTMLElement {
+  const tally = tallyOf(room)
+  const handCount = tally.hand + room.hands.length
+  const open = openRooms.has(room.id)
+  const status = roomStatus(room)
+  const node = el(
+    'section',
+    `room bot-card${open ? ' is-open' : ''}${room.onLeave ? ' is-leave' : ''}${room.kind === 'common' ? ' is-common' : ''}${room.needsMe > 0 ? ' has-need' : ''}${handCount > 0 ? ' has-hand' : ''}`
+  )
+
+  const headNode = el('button', 'bot-head')
+  headNode.type = 'button'
+  headNode.setAttribute('aria-expanded', String(open))
+  headNode.title = open ? '收起会话' : '展开会话'
   headNode.append(el('span', `bot-face${room.kind === 'common' ? ' is-common' : ''}`, initial(room.name)))
-  const idNode = el('div', 'room-id')
-  idNode.append(el('h3', 'room-name', room.name))
+  const idNode = el('span', 'bot-id')
+  idNode.append(el('span', 'bot-name', room.name))
   if (room.specialty !== '') {
-    const sub = el('p', 'room-sub')
+    const sub = el('span', 'bot-sub')
     sub.append(clamp2(room.specialty))
     sub.title = room.specialty
     idNode.append(sub)
   }
   headNode.append(idNode)
+  const stateNode = el('span', `bot-state is-${status.key}`)
+  stateNode.append(el('i'), document.createTextNode(status.label))
+  const counts = el('span', 'bot-counts')
+  counts.append(
+    el('span', `bot-count${room.inProgress > 0 ? ' has' : ''}`, `进行中 ${room.inProgress}`),
+    el('span', `bot-count need${room.needsMe > 0 ? ' has' : ''}`, `需要我 ${room.needsMe}`)
+  )
+  headNode.append(stateNode, counts, el('span', 'chev'))
+  headNode.addEventListener('click', () => {
+    if (openRooms.has(room.id)) openRooms.delete(room.id)
+    else openRooms.add(room.id)
+    renderFloor()
+  })
+  node.append(headNode)
+  if (open) node.append(renderRoomBody(room, now, tally, handCount))
+  return node
+}
+
+/** 二级：展开后的会话列表，沿用 v0.2.0 的房间平面图。 */
+function renderRoomBody(room: Room, now: number, tally: ReturnType<typeof tallyOf>, handCount: number): HTMLElement {
+  const node = el('div', 'room-body')
   const badges = el('div', 'badges')
   badges.append(badge('working', tally.working, '工作'), badge('hand', handCount, '举手'), badge('idle', tally.idle, '空闲'))
   if (room.host !== '') badges.append(el('span', 'tag', `在 ${room.host}`))
   if (room.paused) badges.append(el('span', 'tag', '已暂停'))
   if (room.onLeave) badges.append(el('span', 'tag', room.kind === 'common' ? '空着' : '休假中'))
-  headNode.append(badges)
-  node.append(headNode)
+  node.append(badges)
 
   const hands = el('div', 'hands')
   for (const hand of room.hands) {
@@ -299,13 +353,18 @@ function renderRoom(room: Room, now: number): HTMLElement {
 function renderFloor(): void {
   const top = scroll.scrollTop
   floor.replaceChildren()
+  // 展开状态只保留还在快照里的 bot，否则同一个 id 复用时会被意外展开。
+  if (snapshot?.ok) {
+    const live = new Set(snapshot.rooms.map((room) => room.id))
+    for (const id of openRooms) if (!live.has(id)) openRooms.delete(id)
+  }
   if (!snapshot) {
     floor.append(el('p', 'empty', pullError === '' ? '正在连接 Orca…' : '没拿到平面图，原因见上方横幅。'))
   } else if (!snapshot.ok) {
     floor.append(el('p', 'empty', '没有数据可画。逐条调用的结果见下方「连接诊断」。'))
   } else {
     const now = Date.now()
-    for (const room of snapshot.rooms) floor.append(renderRoom(room, now))
+    for (const room of snapshot.rooms) floor.append(renderBotCard(room, now))
   }
   scroll.scrollTop = top
 }
@@ -387,6 +446,8 @@ function renderDiag(): void {
   line('房间按「工作区挂在哪个 bot 名下」划分，不代表是谁派的工。')
   line('主位 = bot 自己的会话（会话名与 bot 名相同）；认不出的会话一律当员工，不猜。')
   line('派工与员工的对应只用可证明的等式，连不上的不猜。')
+  line('进行中 = ps state 为 working 的会话；需要我 = blocked 会话 + 没落在这些会话上的 needs_you 待办（按会话去重，blocked 不并进进行中）。')
+  line('回复：有派工的走 dispatch:<id>；没有派工的 chat 会话走 orca_session_id:<id>；终端型 agent 不能按会话回，只显示上下文。')
   diag.append(details)
 }
 
@@ -402,7 +463,8 @@ function fillDrawer(desk: Desk): void {
   facts.replaceChildren()
   fact('身份', desk.role === 'main' ? '主位（bot 自己的会话）' : '员工（派来的 worker）')
   fact('所属工作区', desk.workspace || '（未知）')
-  fact('状态', `${STATE_LABEL[desk.state]} · ${whenOf(desk, now)}`)
+  if (desk.sessionId !== '') fact('会话 ID', `${desk.sessionId}${desk.kind === '' ? '' : `（${desk.kind}）`}`, true)
+  fact('状态', `${STATE_LABEL[desk.state]} · ${whenOf(desk, now)}${desk.agentState === '' ? '' : `（ps：${desk.agentState}）`}`)
   fact('最后一句', desk.last === '' ? '（没有）' : desk.last)
   fact('正在跑的工具', desk.tool === '' ? '（没在跑工具）' : desk.tool, true)
   if (desk.hand !== '') fact('待决问题', desk.hand)
@@ -421,17 +483,62 @@ function fillDrawer(desk: Desk): void {
   } else {
     fact('派工', '（没有对应的派工记录）')
   }
-  const blocked = desk.sendBlocked
-  input.disabled = blocked !== ''
-  send.disabled = blocked !== '' || pulling
-  read.disabled = dispatch === null
+  const channel = replyChannel(desk)
+  const canReply = channel !== ''
+  fact('回复通道', channel === 'dispatch' ? '派工 dispatch' : channel === 'session' ? 'chat 会话（orca_session_id）' : desk.sendBlocked)
+  // 没有可寻址地址的会话整块回复入口都不显示，只留上下文。
+  compose.hidden = !canReply
+  input.disabled = !canReply
+  input.placeholder = channel === 'session' ? '回复这个会话…' : '写下要这个 worker 做的事…'
+  send.disabled = !canReply || pulling
+  // 和 loadContext 的守卫一致：没有会话、也没有可回退的派工时，刷新上下文没有意义。
+  read.disabled = desk.sessionId === '' && (desk.dispatch === null || desk.state === 'reclaimed')
+  openOrca.disabled = desk.worktreeId === '' || opening
   if (filledId !== desk.id) {
     input.value = ''
     reply.textContent = ''
+    reply.className = 'reply'
     note.className = 'note'
-    note.textContent = blocked
+    note.textContent = canReply
+      ? channel === 'session'
+        ? '回复会通过 Orca mail 直接发给这个会话。'
+        : '回复会通过 Orca mail 发给这条派工的 worker。'
+      : desk.sendBlocked
     filledId = desk.id
+    void loadContext(desk)
   }
+}
+
+let contextSeq = 0
+/** 「在 Orca 打开」正在请求中：刷新时不要把按钮重新点亮，避免连点两次。 */
+let opening = false
+
+/** 读会话上下文：会话走 agent read；没有会话 id 的已回收派工回退到 worker-read。 */
+async function loadContext(desk: Desk): Promise<void> {
+  const seq = ++contextSeq
+  const dispatchId = desk.sessionId === '' ? desk.dispatch?.id : undefined
+  if (desk.sessionId === '' && (dispatchId === undefined || desk.state === 'reclaimed')) {
+    reply.className = 'reply'
+    reply.textContent = desk.state === 'reclaimed' ? '这个工位已回收，没有可读的上下文。' : '这个会话没有可读的上下文。'
+    return
+  }
+  reply.className = 'reply'
+  reply.textContent = '读取上下文…'
+  try {
+    const result = await orca.plugin.request('office.read', { sessionId: desk.sessionId || undefined, dispatchId, limit: 100 })
+    if (seq !== contextSeq || openId !== desk.id) return
+    if (result.ok) reply.textContent = result.text.trim() === '' ? '（没有可读的上下文）' : result.text
+    else degradeContext(desk, result.error)
+  } catch (error) {
+    if (seq !== contextSeq || openId !== desk.id) return
+    degradeContext(desk, messageOf(error))
+  }
+}
+
+/** 读上下文失败只降级这一块，整块面板照常刷新、别的会话照常能看。 */
+function degradeContext(desk: Desk, error: string): void {
+  reply.className = 'reply is-bad'
+  reply.textContent = `读取上下文失败：${error}\n\n面板照常刷新，可以点「刷新上下文」重试。\n\n--- 最后一句 ---\n${desk.last === '' ? '（没有留下话）' : desk.last}`
 }
 
 function renderDrawer(): void {
@@ -511,41 +618,53 @@ async function pull(force = false): Promise<void> {
 
 async function sendInstruction(): Promise<void> {
   const desk = deskById(openId)
-  if (!desk?.dispatch || desk.sendBlocked !== '') return
+  const channel = desk ? replyChannel(desk) : ''
+  if (!desk || channel === '') return
   const text = input.value.trim()
   if (text === '') {
     note.className = 'note bad'
-    note.textContent = '先写下要它做什么。'
+    note.textContent = '先写下要说的内容。'
     return
   }
   send.disabled = true
   note.className = 'note'
   note.textContent = '发送中…'
   try {
-    const result = await orca.plugin.request('office.send', { dispatchId: desk.dispatch.id, text })
+    const result = await orca.plugin.request('office.send', {
+      text,
+      dispatchId: channel === 'dispatch' ? desk.dispatch?.id : undefined,
+      sessionId: channel === 'session' ? desk.sessionId : undefined
+    })
     note.className = result.ok ? 'note' : 'note bad'
-    note.textContent = result.ok ? '已发送。它收到后会回应，点「读取回应」看。' : `没发出去：${result.message}`
+    note.textContent = result.ok ? '已发送。它收到后会回应；点「刷新上下文」看。' : `没发出去：${result.message}`
     if (result.ok) input.value = ''
   } catch (error) {
     note.className = 'note bad'
     note.textContent = `没发出去：${messageOf(error)}`
   } finally {
-    send.disabled = desk.sendBlocked !== ''
+    send.disabled = replyChannel(desk) === ''
   }
 }
 
-async function readReply(): Promise<void> {
+/** 在 Orca 里显示会话所在的工作区；聊天 tab 暂时没有 CLI 能直接打开。 */
+async function openInOrca(): Promise<void> {
   const desk = deskById(openId)
-  if (!desk?.dispatch) return
-  read.disabled = true
-  reply.textContent = '读取中…'
+  if (!desk || desk.worktreeId === '' || opening) return
+  opening = true
+  openOrca.disabled = true
+  note.className = 'note'
+  note.textContent = '正在让 Orca 显示这个工作区…'
   try {
-    const result = await orca.plugin.request('office.read', { dispatchId: desk.dispatch.id })
-    reply.textContent = result.ok ? result.text : `读取失败：${result.error}`
+    const result = await orca.plugin.request('office.open', { worktreeId: desk.worktreeId })
+    note.className = result.ok ? 'note' : 'note bad'
+    note.textContent = result.ok ? '已在 Orca 显示这个工作区；聊天 tab 请在 Orca 里点开。' : `打不开：${result.message}`
   } catch (error) {
-    reply.textContent = `读取失败：${messageOf(error)}`
+    note.className = 'note bad'
+    note.textContent = `打不开：${messageOf(error)}`
   } finally {
-    read.disabled = false
+    opening = false
+    const now = deskById(openId)
+    openOrca.disabled = now === undefined || now.worktreeId === ''
   }
 }
 
@@ -555,7 +674,11 @@ floor.addEventListener('click', (event) => {
 })
 close.addEventListener('click', closeDrawer)
 send.addEventListener('click', () => void sendInstruction())
-read.addEventListener('click', () => void readReply())
+read.addEventListener('click', () => {
+  const desk = deskById(openId)
+  if (desk) void loadContext(desk)
+})
+openOrca.addEventListener('click', () => void openInOrca())
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') closeDrawer()
 })

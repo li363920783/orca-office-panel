@@ -34,6 +34,7 @@ const PS = {
         {
           paneKey: 'structured-agent-session-s1:chat1',
           orcaSessionId: 's1',
+          address: 'orca_session_id:s1',
           state: 'working',
           taskTitle: '写周报',
           lastAssistantMessage: '好',
@@ -62,8 +63,10 @@ type Answers = {
   bots?: unknown
   ps?: unknown
   items?: Record<string, unknown[]>
+  agents?: unknown
   released?: unknown[]
   read?: unknown
+  transcript?: unknown
   fail?: (args: string[]) => string | null
 }
 
@@ -76,6 +79,9 @@ function cli(answers: Answers, calls: string[][]): CliRunner {
     const good = (result: unknown): CliResult => ({ ok: true, json: { ok: true, result }, error: '', ms: 3 })
     const value = (flag: string): string => args[args.indexOf(flag) + 1] ?? ''
     if (args[0] === 'bot' && args[1] === 'list') return good(answers.bots ?? { bots: [{ name: '小崔' }, { name: '老四' }] })
+    if (args[0] === 'agent' && args[1] === 'list') return good(answers.agents ?? { agents: [{ paneKey: 'structured-agent-session-s1:chat1', kind: 'chat' }] })
+    if (args[0] === 'agent' && args[1] === 'read') return good(answers.transcript ?? { entries: [] })
+    if (args[0] === 'worktree' && args[1] === 'activate') return good({})
     if (args[0] === 'worktree') return good(answers.ps ?? PS)
     if (args[0] === 'bot' && args[1] === 'item') return good({ items: answers.items?.[value('--bot')] ?? [] })
     if (args[0] === 'orchestration' && args[1] === 'worker-list') {
@@ -181,7 +187,7 @@ test('下发指令：只发 dispatch:<id>；不在图里的派工和空内容都
   assert.deepEqual(await worker.request('office.send', { dispatchId: 'ctx_1', text: '   ' }), { ok: false, message: '指令不能为空' })
   assert.deepEqual(await worker.request('office.send', { dispatchId: 'ctx_2', text: '你好' }), {
     ok: false,
-    message: '这条派工已不在当前平面图里，等刷新后再试'
+    message: '这个会话已不在当前平面图里，或没有可用的回复通道，等刷新后再试'
   })
   assert.deepEqual(await worker.request('office.send', { dispatchId: 'ctx_1', text: '把周报发了\n第二行' }), { ok: true, message: '已发送' })
   assert.deepEqual(calls.at(-1), [
@@ -236,7 +242,7 @@ test('已回收的派工：时间窗内的画成空工位', async () => {
   assert.equal(snapshot.rooms[1].desks[0].sendBlocked, '这个工位已回收，终端不在了')
   assert.deepEqual(await worker.request('office.send', { dispatchId: 'ctx_3', text: '你好' }), {
     ok: false,
-    message: '这条派工已不在当前平面图里，等刷新后再试'
+    message: '这个会话已不在当前平面图里，或没有可用的回复通道，等刷新后再试'
   })
 })
 
@@ -310,6 +316,127 @@ test('面板拉取节流：缓存够新就直接回，带 force 才重新采集'
   await worker.request('office.snapshot', { force: true })
   assert.equal(psCalls(), 2, '点「刷新」必须重新采集')
   assert.deepEqual(worker.posts.map((post) => post.event), ['office.changed', 'office.changed'])
+})
+
+const CHAT_PS = {
+  worktrees: [
+    {
+      worktreeId: 'repo::/a',
+      path: '/a',
+      displayName: 'A',
+      bot: '小崔',
+      agents: [
+        {
+          paneKey: 'structured-agent-session-chat1:chat1',
+          orcaSessionId: 'chat1',
+          address: 'orca_session_id:chat1',
+          state: 'done',
+          taskTitle: '聊天',
+          stateStartedAt: Date.now() - HOUR
+        }
+      ]
+    }
+  ],
+  hostScope: { hostIds: ['local'], omittedHostIds: [] },
+  truncated: false,
+  totalCount: 1
+}
+const CHAT_AGENTS = { agents: [{ paneKey: 'structured-agent-session-chat1:chat1', kind: 'chat' }] }
+
+test('chat 会话直接回复：--to orca_session_id:<id>', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({ ps: CHAT_PS, agents: CHAT_AGENTS }, calls))
+  const worker = running = await mountWorker(main)
+  const snapshot = await worker.request('office.snapshot')
+  const desk = snapshot.rooms[0].desks[0]
+  assert.equal(desk.sendBlocked, '', '有地址的 chat 会话有回复入口')
+  assert.equal(desk.address, 'orca_session_id:chat1')
+  assert.deepEqual(await worker.request('office.send', { sessionId: 'chat1', text: '在吗' }), { ok: true, message: '已发送' })
+  assert.deepEqual(calls.at(-1), [
+    'orchestration',
+    'send',
+    '--to',
+    'orca_session_id:chat1',
+    '--type',
+    'question',
+    '--subject',
+    '在吗',
+    '--body',
+    '在吗',
+    '--json'
+  ])
+})
+
+test('没有可寻址地址的会话：不给回复入口，send 也不发', async () => {
+  const calls: string[][] = []
+  const noAddress = {
+    ...CHAT_PS,
+    worktrees: [{ ...CHAT_PS.worktrees[0], agents: [{ ...CHAT_PS.worktrees[0].agents[0], address: '' }] }]
+  }
+  main.setCliRunner(cli({ ps: noAddress, agents: CHAT_AGENTS }, calls))
+  const worker = running = await mountWorker(main)
+  const snapshot = await worker.request('office.snapshot')
+  const desk = snapshot.rooms[0].desks[0]
+  assert.match(desk.sendBlocked, /没有可寻址的地址/)
+  const before = calls.filter((args) => args[0] === 'orchestration' && args[1] === 'send').length
+  assert.equal((await worker.request('office.send', { sessionId: 'chat1', text: '你好' })).ok, false)
+  assert.equal(calls.filter((args) => args[0] === 'orchestration' && args[1] === 'send').length, before, '不会真的发出去')
+})
+
+test('读上下文失败：返回失败结果，快照和推送照常，不打断整块面板', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(
+    cli({ ps: CHAT_PS, agents: CHAT_AGENTS, fail: (args) => (args[0] === 'agent' && args[1] === 'read' ? 'agent transcript unavailable' : null) }, calls)
+  )
+  const worker = running = await mountWorker(main)
+  await worker.request('office.snapshot')
+  assert.deepEqual(await worker.request('office.read', { sessionId: 'chat1', limit: 100 }), {
+    ok: false,
+    text: '',
+    error: 'agent transcript unavailable'
+  })
+  const again = await worker.request('office.snapshot', { force: true })
+  assert.equal(again.ok, true, '读上下文失败不影响下一轮快照')
+  assert.equal(worker.posts.length >= 1, true, '推送通道照常')
+})
+
+test('读上下文：走 agent read --limit，最多 100 条；图外的会话不读', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(
+    cli(
+      {
+        ps: CHAT_PS,
+        agents: CHAT_AGENTS,
+        transcript: {
+          entries: [
+            { kind: 'message', role: 'user', text: '指令' },
+            { kind: 'tool', name: 'Bash', state: 'completed' },
+            { kind: 'message', role: 'assistant', text: '好的' }
+          ]
+        }
+      },
+      calls
+    )
+  )
+  const worker = running = await mountWorker(main)
+  await worker.request('office.snapshot')
+  assert.deepEqual(await worker.request('office.read', { sessionId: 'chat1', limit: 500 }), {
+    ok: true,
+    text: '[user]\n指令\n\n[工具] Bash · completed\n\n[assistant]\n好的',
+    error: ''
+  })
+  assert.deepEqual(calls.at(-1), ['agent', 'read', 'orca_session_id:chat1', '--limit', '100', '--json'])
+  assert.equal((await worker.request('office.read', { sessionId: 's9' })).ok, false, '不读当前平面图外的会话')
+})
+
+test('在 Orca 打开：只对当前图里的工作区调 worktree activate', async () => {
+  const calls: string[][] = []
+  main.setCliRunner(cli({ ps: CHAT_PS, agents: CHAT_AGENTS }, calls))
+  const worker = running = await mountWorker(main)
+  await worker.request('office.snapshot')
+  assert.deepEqual(await worker.request('office.open', { worktreeId: 'repo::/a' }), { ok: true, message: '已在 Orca 显示这个工作区' })
+  assert.deepEqual(calls.at(-1), ['worktree', 'activate', '--worktree', 'repo::/a', '--json'])
+  assert.equal((await worker.request('office.open', { worktreeId: 'repo::/zzz' })).ok, false)
 })
 
 test('post 抛错不打断轮询：这一轮照样拿到快照，下一轮照样采集', async () => {

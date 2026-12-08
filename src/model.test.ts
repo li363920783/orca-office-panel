@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { buildOffice, clip, hostWorkspaceFor, localTime, sessionOf, windowMs, type Raw } from './model'
+import { buildOffice, clip, hostWorkspaceFor, localTime, replyChannel, sessionOf, transcriptText, windowMs, type Raw } from './model'
 
 const NOW = 1_800_000_000_000
 const HOUR = 3_600_000
@@ -126,7 +126,7 @@ test('派工连到人：会话段 + 工作区两条等式；连不上的不猜',
   )
   const idle = room(office, '公共工位区').desks[0]
   assert.equal(idle.dispatch, null)
-  assert.match(idle.sendBlocked, /没找到对应的派工记录/)
+  assert.match(idle.sendBlocked, /这个会话没有可寻址的地址/)
 })
 
 test('同一面板有多条派工时，取最新的一条', () => {
@@ -237,6 +237,101 @@ test('每间房最多画 24 个工位，其余只计数', () => {
   assert.equal(xiaocui?.desks.length, 24)
   assert.equal(xiaocui?.hidden, 6)
   assert.equal(office.counts.idle, 30, '汇总数字不因上限而少算')
+})
+
+test('会话回复通道：有地址的 chat 直接回；terminal 和无地址不给回复入口', () => {
+  const agent = (session: string, state: string, address: string) => ({
+    paneKey: `structured-agent-session-${session}:pane`,
+    orcaSessionId: session,
+    address,
+    state,
+    stateStartedAt: NOW - HOUR
+  })
+  const pane = (session: string): string => `structured-agent-session-${session}:pane`
+  const office = buildOffice(
+    raw({
+      ps: {
+        worktrees: [
+          {
+            worktreeId: 'repo::/a',
+            path: '/a',
+            displayName: 'A',
+            bot: '小崔',
+            agents: [
+              agent('chat1', 'working', 'orca_session_id:chat1'),
+              agent('term1', 'working', 'orca_session_id:term1'),
+              agent('noaddr', 'working', '')
+            ]
+          }
+        ],
+        hostScope: { hostIds: ['local'], omittedHostIds: [] },
+        truncated: false,
+        totalCount: 1
+      },
+      agentKinds: { [pane('chat1')]: 'chat', [pane('term1')]: 'terminal', [pane('noaddr')]: 'chat' }
+    })
+  )
+  const desks = room(office, '小崔').desks
+  const bySession = (session: string) => desks.find((desk) => desk.sessionId === session)
+  assert.equal(bySession('chat1')?.sendBlocked, '')
+  assert.equal(replyChannel(bySession('chat1')!), 'session')
+  assert.match(bySession('term1')?.sendBlocked ?? '', /终端型 agent/)
+  assert.equal(replyChannel(bySession('term1')!), '', '终端型 agent 不显示回复入口')
+  assert.match(bySession('noaddr')?.sendBlocked ?? '', /没有可寻址的地址/)
+  assert.equal(replyChannel(bySession('noaddr')!), '', '没有地址的会话不显示回复入口')
+})
+
+test('一级计数：进行中只算 working；需要我 = blocked + 未落上的 needs_you，按会话去重', () => {
+  const pane = (session: string): string => `structured-agent-session-${session}:chat`
+  const agent = (session: string, state: string) => ({
+    paneKey: pane(session),
+    orcaSessionId: session,
+    address: `orca_session_id:${session}`,
+    state,
+    stateStartedAt: NOW - HOUR
+  })
+  const agents = [agent('w1', 'working'), agent('w2', 'working'), agent('b1', 'blocked'), agent('x1', 'waiting'), agent('d1', 'done')]
+  const office = buildOffice(
+    raw({
+      ps: {
+        worktrees: [{ worktreeId: 'repo::/a', path: '/a', displayName: 'A', bot: '小崔', agents }],
+        hostScope: { hostIds: ['local'], omittedHostIds: [] },
+        truncated: false,
+        totalCount: 1
+      },
+      agentKinds: Object.fromEntries(agents.map((entry) => [entry.paneKey, 'chat'])),
+      live: [{ dispatchId: 'ctx_b', terminalState: 'active', resource: { worktreeId: 'repo::/a' } }],
+      shows: { ctx_b: { dispatch: { assigneePaneKey: pane('b1') } } },
+      items: {
+        小崔: [
+          { number: 1, title: '落在 blocked 会话上', status: 'needs_you', links: [{ kind: 'dispatch', ref: 'ctx_b' }] },
+          { number: 2, title: '房间门口 1', status: 'needs_you' },
+          { number: 3, title: '房间门口 2', status: 'needs_you' }
+        ]
+      }
+    })
+  )
+  const r = room(office, '小崔')
+  assert.equal(r.inProgress, 2, 'blocked / waiting 不并进进行中')
+  // blocked 1 个；落在它上面的待办去重掉；另外两个待办各算 1。
+  assert.equal(r.needsMe, 3)
+  const blocked = r.desks.find((desk) => desk.sessionId === 'b1')
+  assert.equal(blocked?.state, 'hand', 'blocked 的会话显示为举手')
+})
+
+test('上下文文本：消息带角色，工具只留名字和状态，读不到给说明', () => {
+  assert.equal(
+    transcriptText({
+      entries: [
+        { kind: 'message', role: 'user', text: '指令' },
+        { kind: 'tool', name: 'Bash', state: 'completed' },
+        { kind: 'message', role: 'assistant', text: '好的' }
+      ]
+    }),
+    '[user]\n指令\n\n[工具] Bash · completed\n\n[assistant]\n好的'
+  )
+  assert.equal(transcriptText({ entries: [] }), '（没有可读的上下文）')
+  assert.equal(transcriptText(null), '（没有可读的上下文）')
 })
 
 test('主位：会话名与 bot 名相同的那个 agent；认不出的都当员工', () => {

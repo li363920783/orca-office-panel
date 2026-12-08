@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "office-panel",
   "name": "办公室平面图",
-  "version": "0.2.0",
-  "description": "把 Orca 的 bot 和 worker 画成一张办公室平面图：每个 bot 一间办公室，worker 是工位上的员工，工作 / 举手 / 空闲 / 已回收一眼看清，点员工可看详情并下发指令。",
+  "version": "0.3.0",
+  "description": "把 Orca 的 bot 和会话画成一张办公室平面图：一级看每个 bot 的状态、进行中会话数和需要我数，点开看会话，点会话直接回复并读上下文。",
   "engines": {
     "orca": ">=1.4.248"
   },

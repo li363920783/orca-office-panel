@@ -1,7 +1,10 @@
 # 办公室平面图（orca-office-panel）
 
-把 Orca 的 bot 和 worker 画成一张办公室平面图：每个 bot 一间办公室，worker 是工位上的员工。
-顶部一眼看到全公司「N 人工作 · M 举手 · K 空闲 · X 已回收」，点员工看详情并下发指令。
+把 Orca 的 bot 和会话画成一张办公室平面图：一级是 bot 卡片，点开看会话，点会话直接回复并读上下文。
+
+- **一级**：每个 bot 一张卡片，显示当前状态、有几个进行中的会话、几个需要我；默认收起。
+- **二级**：点开卡片，沿用 v0.2.0 的房间平面图（主位 + 员工工位 + 已下班折叠区）。
+- **三级**：点会话打开详情，面板内只读最近 100 条转录，能直接回复，也能让 Orca 显示会话所在工作区。
 
 只画平面图，不做状态栏条目和桌面通知。
 
@@ -10,7 +13,7 @@
 需要 Orca 桌面版 ≥ 1.4.248（用到 manifest v2、`ui: "html"` 面板、自定义编辑器 `frame: "isolated"`、`newFiles`、插件设置）。
 
 ```sh
-orca plugin install li363920783/orca-office-panel@v0.2.0
+orca plugin install li363920783/orca-office-panel@v0.3.0
 ```
 
 首次安装会要你批准三样东西（只读）：
@@ -56,6 +59,13 @@ orca plugin install li363920783/orca-office-panel@v0.2.0
 房间按「工作区挂在哪个 bot 名下」划分（`ps` 的 `bot` 字段），没归属的进公共工位区。
 这只是工作区的归属，不代表是谁派的工。没有活跃员工的房间整体「休假中」。
 
+### 一级卡片上的两个数
+
+| 数 | 判据 |
+|---|---|
+| 进行中 | 该 bot 名下 `state=working` 的会话数；`blocked` / `waiting` **不算**进行中（owner 2026-12-08 拍板） |
+| 需要我 | 该 bot 的 `needs_you` 待办数 + 该 bot 名下 `state=blocked` 的会话数，按会话去重（落在 blocked 会话上的待办不重复算）。**这条口径 owner 未单独拍，属暂定** |
+
 **主位**：bot 自己的会话（home chat）排在房间最前面，是一张整宽的「主管桌」，标「主位」。
 判据是 `worktree ps` 里这个 agent 的 `conversationName` 与所在工作区的 `bot` 名相同（1.4.284 实测：小崔 / 老四 / 一诺随访的 home chat 都是这样命名的）。
 同一个 bot 有多个同名会话面板时，最活跃的那个当主位；认不出的（老宿主没有 `conversationName`、会话名不叫 bot 名）一律当员工，不猜。
@@ -66,7 +76,7 @@ orca plugin install li363920783/orca-office-panel@v0.2.0
 
 ## 派工怎么连到人
 
-下发指令要 `dispatchId`，而 `ps` 只给 agent 的面板。连接只用可证明的等式，连不上的不猜：
+按派工回复要 `dispatchId`，而 `ps` 只给 agent 的面板。连接只用可证明的等式，连不上的不猜：
 
 1. `worker-show` 的 `dispatch.assigneePaneKey` === `ps` 的 `agents[].paneKey`；
 2. 或者：`assigneePaneKey` 的会话段（`structured-agent-session-<orcaSessionId>:<uuid>` 的前半）=== `agents[].orcaSessionId`，`ps` 里这个会话只有一个面板，**并且**这条派工的 `resource.worktreeId` === 该面板所在工作区的 `worktreeId`。
@@ -88,10 +98,21 @@ orca plugin install li363920783/orca-office-panel@v0.2.0
 - 推送给面板失败（面板没开、通道断了）只记日志，不会打断 worker 的轮询。
 - 顶部和「连接诊断」里分开写「最后一次推送」「最后一次拉取」，推送通道通不通一眼可见。
 
-## 下发指令
+## 会话详情、回复、上下文
 
-只用 `orca orchestration send --to dispatch:<id> --type question`。
-派工不在当前平面图里、或输入为空时拒绝发送。发送后点「读取回应」看 `worker-read` 的最后几条回应。
+点会话打开详情抽屉：
+
+- **上下文**：自动读最近 100 条转录（`orca agent read orca_session_id:<id> --limit 100 --json`）。
+  消息带角色，工具调用只留名字和状态。读失败只在这一块显示错误 + 最后一句，面板照常刷新。
+- **回复**：有派工的会话走 `orchestration send --to dispatch:<id>`（v0.2.0 起就在用）；
+  没有派工的 chat 会话走 `orchestration send --to orca_session_id:<id>`。
+  终端型 agent 今天不收会话 ID 消息（要用终端 handle），所以只显示上下文，不显示回复入口。
+  没有可寻址地址的会话同样不显示回复入口。
+- **在 Orca 打开**：调 `worktree activate` 让 Orca 显示会话所在工作区。聊天 tab 目前没有 CLI
+  能直接聚焦，所以还需要在 Orca 里点一下那个会话；`orca://` 深链只支持 connector 会话
+  （slack / discord / linear / github / webhook），不适用于原生 chat。
+
+发送永远只在人点击时发生；插件不会自己给任何 agent 发消息。
 
 ## 连接诊断
 

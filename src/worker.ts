@@ -8,8 +8,8 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { buildOffice, clip, hostWorkspaceFor, windowMs, type Raw, type RawDispatch, type RawHostAgent, type RawHostWorkspace, type RawItem, type RawWorkerRow, type RawShow } from './model'
-import type { CallDiag, OfficeSnapshot, ReadResult, SendResult } from './protocol'
+import { buildOffice, clip, hostWorkspaceFor, replyChannel, transcriptText, windowMs, type Raw, type RawDispatch, type RawHostAgent, type RawHostWorkspace, type RawItem, type RawTranscriptEntry, type RawWorkerRow, type RawShow } from './model'
+import type { CallDiag, OfficeSnapshot, OpenResult, ReadResult, SendResult } from './protocol'
 
 const DEFAULT_SINCE = '12h'
 const DEFAULT_POLL_SECONDS = 10
@@ -202,9 +202,10 @@ export async function collect(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
 
   // 已回收名单和 ps 同时起跑（它最慢）；ps 挂了就不用它。
   const releasedPending = releasedRows(orca, envArgs, calls)
-  const [botsCall, psCall, liveCalls] = await Promise.all([
+  const [botsCall, psCall, agentListCall, liveCalls] = await Promise.all([
     call('bot list', ['bot', 'list', '--json']),
     call('worktree ps', ['worktree', 'ps', '--since', since, '--json']),
+    call('agent list', ['agent', 'list', '--json']),
     Promise.all(
       LIVE_STATES.map((state) =>
         call(`worker-list ${state}`, ['orchestration', 'worker-list', '--terminal-state', state, '--limit', '100', '--json', '--full'])
@@ -215,6 +216,11 @@ export async function collect(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
 
   const bots = botsCall.ok ? ((resultOf(botsCall.json) as Raw['bots']) ?? {}) : null
   const ps = psCall.ok ? ((resultOf(psCall.json) as Raw['ps']) ?? {}) : null
+  // 会话类型（chat / terminal）：只有 chat 能用 orca_session_id 直接回复。
+  const agentKinds: Record<string, string> = {}
+  for (const row of (resultOf(agentListCall.json).agents as { paneKey?: string; kind?: string }[] | undefined) ?? []) {
+    if (str(row.paneKey) !== '' && str(row.kind) !== '') agentKinds[str(row.paneKey)] = str(row.kind)
+  }
   const liveById = new Map<string, RawWorkerRow>()
   for (const entry of liveCalls) {
     for (const row of (resultOf(entry.json).workers as RawWorkerRow[] | undefined) ?? []) liveById.set(row.dispatchId, row)
@@ -325,6 +331,8 @@ export async function collect(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
     live,
     released,
     shows: showRecord,
+    agentKinds,
+    agentListError: agentListCall.ok ? '' : (calls.find((entry) => entry.call === 'agent list')?.error ?? 'agent list 失败'),
     hostWorkspaces,
     hostAgents,
     since,
@@ -338,12 +346,24 @@ export async function collect(orca: OrcaWorkerApi): Promise<OfficeSnapshot> {
   return snapshot
 }
 
-function sendable(): Set<string> {
+/** 当前可回复的目标：dispatch:<id> 或 orca_session_id:<id>，和面板上看到的一致。 */
+function replyTargets(): Set<string> {
   const ids = new Set<string>()
   for (const room of last?.rooms ?? []) {
     for (const desk of room.desks) {
-      if (desk.dispatch && desk.sendBlocked === '') ids.add(desk.dispatch.id)
+      const channel = replyChannel(desk)
+      if (channel === 'dispatch' && desk.dispatch) ids.add(`dispatch:${desk.dispatch.id}`)
+      else if (channel === 'session') ids.add(desk.address)
     }
+  }
+  return ids
+}
+
+/** 当前图里的会话 id：读上下文前校验，不读图外的会话。 */
+function sessionIds(): Set<string> {
+  const ids = new Set<string>()
+  for (const room of last?.rooms ?? []) {
+    for (const desk of room.desks) if (desk.sessionId !== '') ids.add(desk.sessionId)
   }
   return ids
 }
@@ -353,18 +373,32 @@ async function envArgs(orca: OrcaWorkerApi): Promise<string[]> {
   return environment === '' ? [] : ['--environment', environment]
 }
 
-/** 下发指令：只用 `orca orchestration send --to dispatch:<id>`，绝不往别的 agent 终端打字。 */
-async function send(orca: OrcaWorkerApi, input: { dispatchId: string; text: string }): Promise<SendResult> {
+/**
+ * 回复一个会话：有派工就 `--to dispatch:<id>`，否则 chat 会话 `--to orca_session_id:<id>`。
+ * 绝不往任何 agent 的终端里打字。
+ */
+async function send(orca: OrcaWorkerApi, input: { text: string; dispatchId?: string; sessionId?: string }): Promise<SendResult> {
   const text = str(input?.text).trim()
   const dispatchId = str(input?.dispatchId)
+  const sessionId = str(input?.sessionId)
   if (text === '') return { ok: false, message: '指令不能为空' }
-  if (!sendable().has(dispatchId)) return { ok: false, message: '这条派工已不在当前平面图里，等刷新后再试' }
-  const subject = clip(text.split('\n')[0], 60) || '平面图下发指令'
+  // 会话用 ps 给的 address（如 orca_session_id:<uuid>），不再自己拼，免得和实际可寻址地址漂移。
+  // 只取真正走会话通道的工位：有派工的走 dispatch，终端/无地址的不发。
+  const sessionDesk =
+    sessionId === ''
+      ? undefined
+      : (last?.rooms ?? []).flatMap((room) => room.desks).find((desk) => desk.sessionId === sessionId && replyChannel(desk) === 'session')
+  const target = dispatchId !== '' ? `dispatch:${dispatchId}` : (sessionDesk?.address ?? '')
+  if (target === '') {
+    return { ok: false, message: sessionId !== '' ? '这个会话已不在当前平面图里，或没有可用的回复通道，等刷新后再试' : '没有可回复的目标' }
+  }
+  if (!replyTargets().has(target)) return { ok: false, message: '这个会话已不在当前平面图里，或没有可用的回复通道，等刷新后再试' }
+  const subject = clip(text.split('\n')[0], 60) || '平面图回复'
   const result = await runner([
     'orchestration',
     'send',
     '--to',
-    `dispatch:${dispatchId}`,
+    target,
     '--type',
     'question',
     '--subject',
@@ -401,15 +435,41 @@ function replyText(json: unknown): string {
   return joined.length > 1200 ? `${joined.slice(0, 1200)}…` : joined
 }
 
-async function read(orca: OrcaWorkerApi, input: { dispatchId: string }): Promise<ReadResult> {
+/**
+ * 读上下文：会话走 `orca agent read`（chat / terminal 都能读），
+ * 没有会话 id 的已回收派工回退到 `orchestration worker-read`。
+ */
+async function read(orca: OrcaWorkerApi, input: { sessionId?: string; dispatchId?: string; limit?: number }): Promise<ReadResult> {
+  const sessionId = str(input?.sessionId)
+  if (sessionId !== '') {
+    if (!sessionIds().has(sessionId)) return { ok: false, text: '', error: '这个会话不在当前平面图里，等刷新后再试' }
+    const limit = Math.min(100, Math.max(1, Math.round(Number(input?.limit) || 100)))
+    const result = await runner(['agent', 'read', `orca_session_id:${sessionId}`, '--limit', String(limit), '--json', ...(await envArgs(orca))])
+    if (!result.ok) {
+      logThrottled(orca, 'agent read', result.error)
+      return { ok: false, text: '', error: result.error }
+    }
+    return { ok: true, text: transcriptText(resultOf(result.json) as { entries?: RawTranscriptEntry[] }), error: '' }
+  }
   const dispatchId = str(input?.dispatchId)
-  if (dispatchId === '') return { ok: false, text: '', error: '缺少 dispatchId' }
+  if (dispatchId === '') return { ok: false, text: '', error: '缺少 sessionId 或 dispatchId' }
   const result = await runner(['orchestration', 'worker-read', '--dispatch', dispatchId, '--json', ...(await envArgs(orca))])
   if (!result.ok) {
     logThrottled(orca, 'orchestration worker-read', result.error)
     return { ok: false, text: '', error: result.error }
   }
   return { ok: true, text: replyText(result.json), error: '' }
+}
+
+/** 在 Orca 里显示会话所在的工作区（聊天 tab 目前没有 CLI 能直接打开）。 */
+async function open(orca: OrcaWorkerApi, input: { worktreeId: string }): Promise<OpenResult> {
+  const worktreeId = str(input?.worktreeId)
+  if (worktreeId === '') return { ok: false, message: '缺少工作区 id' }
+  const known = new Set((last?.rooms ?? []).flatMap((room) => room.desks.map((desk) => desk.worktreeId)).filter((id) => id !== ''))
+  if (!known.has(worktreeId)) return { ok: false, message: '这个工作区不在当前平面图里，等刷新后再试' }
+  const result = await runner(['worktree', 'activate', '--worktree', worktreeId, '--json', ...(await envArgs(orca))])
+  if (!result.ok) logThrottled(orca, 'worktree activate', result.error)
+  return result.ok ? { ok: true, message: '已在 Orca 显示这个工作区' } : { ok: false, message: result.error }
 }
 
 async function refresh(): Promise<OfficeSnapshot> {
@@ -470,6 +530,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
   orca.panels.handle('office.send', async (input) => send(orca, input))
   orca.panels.handle('office.read', async (input) => read(orca, input))
+  orca.panels.handle('office.open', async (input) => open(orca, input))
   settingsSub = orca.settings.onDidChange(() => {
     if (!wanted) return
     stopTimer()
